@@ -1,4 +1,5 @@
 #include "ops/col2im.hpp"
+#include "cpu/elementwise.hpp"
 #include <stdexcept>
 
 col2ImOp::col2ImOp(std::vector<std::shared_ptr<Tensor>> inputs, size_t output_height, size_t output_width)
@@ -24,12 +25,7 @@ std::shared_ptr<Tensor> col2ImOp::forward() {
     }
 
     auto output = std::make_shared<Tensor>(std::vector<size_t>{input->shape()[0], input->shape()[1], output_height, output_width});
-    const float *input_data = input->data();
-    float *output_data = output->data();
-    const size_t size = input->size();
-    for (size_t i = 0; i < size; ++i) {
-        output_data[i] = input_data[i];
-    }
+    cpu_copy(input->data(), output->data(), input->size());
 
     if (input->requires_grad()) {
         output->set_requires_grad(true);
@@ -61,10 +57,5 @@ void col2ImOp::backward(std::shared_ptr<Tensor> grad) const {
         input->set_grad(std::make_shared<Tensor>(input->shape()));
     }
 
-    const float *grad_data = grad->data();
-    float *input_grad = input->get_grad()->data();
-    const size_t size = input->size();
-    for (size_t i = 0; i < size; ++i) {
-        input_grad[i] += grad_data[i];
-    }
+    cpu_accumulate(grad->data(), input->get_grad()->data(), input->size());
 }

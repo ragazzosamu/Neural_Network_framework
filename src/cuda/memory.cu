@@ -1,17 +1,8 @@
 #include "cuda/memory.hpp"
+#include "utils.cuh"
 #include <cuda_runtime.h>
-#include <stdexcept>
-#include <string>
 
 // memory managment of the gpu. additional layer
-
-// Throws if a CUDA call returned an error. `what` names the failed call,
-// so the message says where the error came from.
-static void check(cudaError_t err, const char *what) {
-    if (err != cudaSuccess) {
-        throw std::runtime_error(std::string(what) + " failed: " + cudaGetErrorString(err));
-    }
-}
 
 // Asks the driver how many GPUs there are. A failure here (e.g. no driver)
 // is not an error for the program: it just means CUDA is not available.
@@ -30,6 +21,21 @@ bool cuda_is_available() {
     // static: initialized only on the first call, then the cached value is returned.
     static const bool available = query_cuda_available();
     return available;
+}
+
+// Asks the driver how many SMs the current GPU has.
+static int query_sm_count() {
+    int device = 0;
+    check(cudaGetDevice(&device), "cudaGetDevice");
+    int count = 0;
+    check(cudaDeviceGetAttribute(&count, cudaDevAttrMultiProcessorCount, device), "cudaDeviceGetAttribute");
+    return count;
+}
+
+int cuda_sm_count() {
+    // Same caching as cuda_is_available(): the SM count never changes.
+    static const int count = query_sm_count();
+    return count;
 }
 
 float *cuda_alloc(size_t n) {
@@ -56,3 +62,17 @@ void cuda_copy_gpu_to_cpu(float *dst, const float *src, size_t n) {
 void cuda_copy_gpu_to_gpu(float *dst, const float *src, size_t n) {
     check(cudaMemcpy(dst, src, sizeof(float) * n, cudaMemcpyDeviceToDevice), "cudaMemcpy gpu->gpu");
 }
+
+/*
+__global__ void clone_kernel(float *dst, const float *src, size_t n) {
+    size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+
+    for(; i < n)
+}
+
+void cuda_clone(float *dst, const float *src, size_t n) {
+    static const unsigned int blocks_limit = max_blocks(clone_kernel);
+    const unsigned int blocks = block_counting(n, blocks_limit);
+}
+    */

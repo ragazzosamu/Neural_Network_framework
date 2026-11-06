@@ -1,6 +1,5 @@
 #include "ops/softmax.hpp"
-#include <algorithm>
-#include <cmath>
+#include "cpu/softmax.hpp"
 #include <stdexcept>
 
 // Computes softmax(x) along the last dimension, applied independently to
@@ -47,25 +46,7 @@ std::shared_ptr<Tensor> SoftmaxOp::forward() {
 
     size_t operation_number = total_size / row_length;
 
-    for (size_t i = 0; i < operation_number; ++i) {
-        size_t offset = i * row_length;
-
-        // Subtracting the row's max before exponentiating avoids overflow in
-        // std::exp without changing the result (softmax is shift-invariant).
-        float max_value = *std::max_element(&data[offset], &data[offset + row_length]);
-        float sum = 0.0f;
-
-        // Compute exp(x - max_value) for the row and accumulate the sum
-        // needed to normalize it right after.
-        for (size_t j = 0; j < row_length; ++j) {
-            output_data[offset + j] = std::exp(data[offset + j] - max_value);
-            sum += output_data[offset + j];
-        }
-
-        for (size_t j = 0; j < row_length; ++j) {
-            output_data[offset + j] /= sum;
-        }
-    }
+    cpu_softmax(data, output_data, operation_number, row_length);
 
     if (input->requires_grad()) {
         output.set_requires_grad(true);
@@ -129,21 +110,5 @@ void SoftmaxOp::backward(std::shared_ptr<Tensor> grad) const {
 
     size_t operation_number = input->size() / row_length;
 
-    float *grad_input = input->get_grad()->data();
-    const float *grad_data = grad->data();
-    const float *output_data = saved_output->data();
-    for (size_t i = 0; i < operation_number; ++i) {
-        size_t offset = i * row_length;
-
-        // dot_product = sum_k(g_k * y_k) for this row.
-        float dot_product = 0.0f;
-        for (size_t j = 0; j < row_length; ++j) {
-            dot_product += grad_data[offset + j] * output_data[offset + j];
-        }
-
-        for (size_t j = 0; j < row_length; ++j) {
-            float dx_j = output_data[offset + j] * (grad_data[offset + j] - dot_product);
-            grad_input[offset + j] += dx_j;
-        }
-    }
+    cpu_softmax_backward(saved_output->data(), grad->data(), input->get_grad()->data(), operation_number, row_length);
 }

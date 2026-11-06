@@ -1,4 +1,5 @@
 #include "ops/flatten_convolution_output.hpp"
+#include "cpu/elementwise.hpp"
 
 #include <stdexcept>
 #include <vector>
@@ -31,10 +32,5 @@ void FlattenConvolutionOutputOp::backward(std::shared_ptr<Tensor> grad) const {
         input->set_grad(std::make_shared<Tensor>(input->shape()));
     }
 
-    float *input_grad = input->get_grad()->data();
-    const float *grad_data = grad->data();
-    const std::size_t size = input->size();
-    for (std::size_t index = 0; index < size; ++index) {
-        input_grad[index] += grad_data[index];
-    }
+    cpu_accumulate(grad->data(), input->get_grad()->data(), input->size());
 }

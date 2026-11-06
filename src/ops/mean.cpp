@@ -1,5 +1,6 @@
 
 #include "ops/mean.hpp"
+#include "cpu/mean.hpp"
 #include <stdexcept>
 
 std::shared_ptr<Tensor> MeanOp::forward() {
@@ -16,7 +17,6 @@ std::shared_ptr<Tensor> MeanOp::forward() {
         throw std::invalid_argument("Input tensors must not be null");
     }
 
-    const float *input_data = input_tensor->data();
     size_t input_size = input_tensor->size();
 
     // Avoid dividing by zero on an empty tensor.
@@ -24,13 +24,8 @@ std::shared_ptr<Tensor> MeanOp::forward() {
         throw std::invalid_argument("Input tensor must not be empty");
     }
 
-    float sum = 0.0f;
-    for (size_t i = 0; i < input_size; ++i) {
-        sum += input_data[i];
-    }
-
     auto output = std::make_shared<Tensor>(std::vector<size_t>{1});
-    output->data()[0] = sum / static_cast<float>(input_size);
+    cpu_mean(input_tensor->data(), output->data(), input_size);
 
     if (input_tensor->requires_grad()) {
         output->set_requires_grad(true);
@@ -58,11 +53,5 @@ void MeanOp::backward(std::shared_ptr<Tensor> grad) const {
         input_tensor->set_grad(std::make_shared<Tensor>(input_tensor->shape()));
     }
 
-    float *input_grad = input_tensor->get_grad()->data();
-    const float *grad_data = grad->data();
-    float grad_value = grad_data[0] / static_cast<float>(input_size);
-
-    for (size_t i = 0; i < input_size; ++i) {
-        input_grad[i] += grad_value;
-    }
+    cpu_mean_backward(grad->data(), input_tensor->get_grad()->data(), input_size);
 };

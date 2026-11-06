@@ -75,6 +75,33 @@ target_link_libraries(tensor_lib PUBLIC nn_arch_flags)
 # include/cuda/ are plain C++, so nothing else needs the CUDA headers.
 target_link_libraries(tensor_lib PRIVATE CUDA::cudart)
 
+# Kernels: the loops on raw buffers, one file per op, called by the ops and
+# the optimizers. They know nothing about Tensor. The ops validate the
+# shapes, allocate the outputs and pick the kernel to call.
+add_library(cpu_kernels_lib
+            src/cpu/matadd.cpp
+            src/cpu/matmul.cpp
+            src/cpu/relu.cpp
+            src/cpu/softmax.cpp
+            src/cpu/crossentropy.cpp
+            src/cpu/mean.cpp
+            src/cpu/mse.cpp
+            src/cpu/im2col.cpp
+            src/cpu/elementwise.cpp
+            src/cpu/sgd.cpp
+            src/cpu/adam.cpp)
+target_include_directories(cpu_kernels_lib PUBLIC include)
+# The hot loops live here, so they must get the -march flag too.
+target_link_libraries(cpu_kernels_lib PUBLIC nn_arch_flags)
+
+add_library(cuda_kernels_lib
+            src/cuda/matadd.cu)
+target_include_directories(cuda_kernels_lib PUBLIC include)
+# cuda_sm_count() comes from tensor_lib (src/cuda/memory.cu).
+target_link_libraries(cuda_kernels_lib PUBLIC tensor_lib)
+# As for tensor_lib: the CUDA runtime is used only inside the .cu files.
+target_link_libraries(cuda_kernels_lib PRIVATE CUDA::cudart)
+
 add_library(operations_lib
             src/ops/matadd.cpp
             src/ops/matmul.cpp
@@ -89,6 +116,7 @@ add_library(operations_lib
             src/ops/weight2col.cpp)
 target_include_directories(operations_lib PUBLIC include)
 target_link_libraries(operations_lib PUBLIC tensor_lib)
+target_link_libraries(operations_lib PRIVATE cpu_kernels_lib cuda_kernels_lib)
 
 option(NN_USE_OPENBLAS "Use OpenBLAS for 2D operations" OFF)
 option(NN_FETCH_OPENBLAS "Download OpenBLAS with FetchContent" ON)
@@ -116,7 +144,7 @@ if(NN_USE_OPENBLAS)
             message(FATAL_ERROR "FetchContent downloaded OpenBLAS, but no CMake target was created.")
         endif()
 
-        target_include_directories(operations_lib PRIVATE
+        target_include_directories(cpu_kernels_lib PRIVATE
             ${openblas_SOURCE_DIR}
             ${openblas_SOURCE_DIR}/include
             ${openblas_SOURCE_DIR}/lapack-netlib/CBLAS/include
@@ -124,7 +152,7 @@ if(NN_USE_OPENBLAS)
             ${openblas_BINARY_DIR}/include
             ${openblas_BINARY_DIR}/include/openblas
         )
-        target_link_libraries(operations_lib PRIVATE ${OPENBLAS_TARGET})
+        target_link_libraries(cpu_kernels_lib PRIVATE ${OPENBLAS_TARGET})
     else()
         set(OPENBLAS_ROOT "" CACHE PATH "OpenBLAS installation directory")
 
@@ -145,11 +173,11 @@ if(NN_USE_OPENBLAS)
             )
         endif()
 
-        target_include_directories(operations_lib PRIVATE ${OPENBLAS_INCLUDE_DIR})
-        target_link_libraries(operations_lib PRIVATE ${OPENBLAS_LIBRARY})
+        target_include_directories(cpu_kernels_lib PRIVATE ${OPENBLAS_INCLUDE_DIR})
+        target_link_libraries(cpu_kernels_lib PRIVATE ${OPENBLAS_LIBRARY})
     endif()
 
-    target_compile_definitions(operations_lib PRIVATE NN_USE_OPENBLAS)
+    target_compile_definitions(cpu_kernels_lib PRIVATE NN_USE_OPENBLAS)
 endif()
 
 add_library(loss_lib
@@ -174,6 +202,7 @@ add_library(optimizer_lib
             src/optimizer/adam.cpp)
 target_include_directories(optimizer_lib PUBLIC include)
 target_link_libraries(optimizer_lib PUBLIC tensor_lib)
+target_link_libraries(optimizer_lib PRIVATE cpu_kernels_lib)
 
 add_executable(TensorTest tests/test_tensor.cpp)
 target_link_libraries(TensorTest PRIVATE tensor_lib)
@@ -195,6 +224,12 @@ target_link_libraries(ModuleTest PRIVATE Catch2::Catch2WithMain)
 add_executable(OptimizerTest tests/test_optimizer.cpp)
 target_link_libraries(OptimizerTest PRIVATE optimizer_lib nn_lib operations_lib tensor_lib)
 target_link_libraries(OptimizerTest PRIVATE Catch2::Catch2WithMain)
+
+# GPU tests: they compare the CUDA kernels with the CPU ones, and are skipped
+# when no CUDA GPU is available.
+add_executable(CudaTest tests/test_cuda.cpp)
+target_link_libraries(CudaTest PRIVATE operations_lib tensor_lib)
+target_link_libraries(CudaTest PRIVATE Catch2::Catch2WithMain)
 
 add_executable(xor examples/cpp/xor.cpp)
 target_link_libraries(xor PRIVATE optimizer_lib nn_lib operations_lib tensor_lib loss_lib)

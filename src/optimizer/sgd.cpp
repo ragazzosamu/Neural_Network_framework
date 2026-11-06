@@ -1,4 +1,5 @@
 #include "optimizer/sgd.hpp"
+#include "cpu/sgd.hpp"
 
 void SGD::step() {
 
@@ -8,12 +9,6 @@ void SGD::step() {
             throw std::runtime_error("SGD optimizer: gradient is null for a parameter");
         }
 
-        float *param_data = param->data();
-        const float *grad_data = grad->data();
-        const size_t size = param->size();
-
-        for (size_t i = 0; i < size; ++i) {
-            param_data[i] -= learning_rate * grad_data[i];
-        }
+        cpu_sgd_step(grad->data(), param->data(), param->size(), learning_rate);
     }
 }

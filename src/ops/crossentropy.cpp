@@ -1,13 +1,6 @@
 #include "ops/crossentropy.hpp"
-#include <cmath>
+#include "cpu/crossentropy.hpp"
 #include <stdexcept>
-
-namespace {
-// Added to the predicted probability before taking its log (forward) or
-// dividing by it (backward), to avoid log(0) / division by zero when a
-// predicted probability underflows to exactly 0.
-constexpr float kEpsilon = 1e-7f;
-} // namespace
 
 // Computes, for each row, the cross-entropy loss = -sum_j(target_j * log(p_j))
 // between the predicted distribution (o_inputs[0], typically a softmax
@@ -42,33 +35,15 @@ std::shared_ptr<Tensor> CrossEntropyOp::forward() {
         throw std::invalid_argument("The last dimension must be non-zero");
     }
 
-    const float *model_output_data = model_output->data();
-    const float *target_data = target->data();
-
     // One loss value per row: same shape as the inputs, but with the last
     // dimension collapsed to 1.
     vector<size_t> loss_shape = shape;
     loss_shape.back() = 1;
     Tensor loss(loss_shape);
-    float *loss_data = loss.data();
 
     size_t operation_number = model_output->size() / column_number;
 
-    for (size_t i = 0; i < operation_number; ++i) {
-        size_t offset = i * column_number;
-        float sum = 0.0f;
-
-        // sum_j(target_j * log(p_j)) for this row. Adding kEpsilon guards
-        // against log(0): when target_j is 0 (as it is for every non-target
-        // class in a one-hot target), that term should contribute 0 to the
-        // sum regardless of p_j, but 0 * log(0) would otherwise evaluate to
-        // NaN (0 * -inf) in floating point.
-        for (size_t j = 0; j < column_number; ++j) {
-            sum += target_data[offset + j] * std::log(model_output_data[offset + j] + kEpsilon);
-        }
-
-        loss_data[i] = -sum;
-    }
+    cpu_crossentropy(model_output->data(), target->data(), loss.data(), operation_number, column_number);
 
     if (model_output->requires_grad() || target->requires_grad()) {
         loss.set_requires_grad(true);
@@ -120,21 +95,7 @@ void CrossEntropyOp::backward(std::shared_ptr<Tensor> grad) const {
         model_output->set_grad(std::make_shared<Tensor>(shape));
     }
 
-    const float *model_output_data = model_output->data();
-    const float *target_data = target->data();
-    const float *grad_data = grad->data();
-    float *grad_output = model_output->get_grad()->data();
+    size_t operation_number = model_output->size() / column_number;
 
-    size_t size = model_output->size();
-
-    for (size_t i = 0; i < size; ++i) {
-        size_t batch_idx = i / column_number;
-
-        // grad_data holds one value per row (loss has shape (...,1)), so
-        // every element within a row shares the same incoming gradient.
-        float local_grad = target_data[i] / (model_output_data[i] + kEpsilon);
-        float total_grad = grad_data[batch_idx] * local_grad;
-
-        grad_output[i] -= total_grad;
-    }
+    cpu_crossentropy_backward(model_output->data(), target->data(), grad->data(), model_output->get_grad()->data(), operation_number, column_number);
 }

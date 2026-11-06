@@ -16,6 +16,13 @@
 bool cuda_is_available();
 
 /**
+ * @brief Returns the number of SMs (streaming multiprocessors) of the current
+ *        GPU, e.g. 56 on an RTX 4070 SUPER. The query is done once, on the
+ *        first call; later calls return the cached result.
+ */
+int cuda_sm_count();
+
+/**
  * @brief Allocates a buffer of @p n floats on the GPU.
  *        The memory is NOT initialized (see cuda_memset_zero()).
  * @return A device pointer: it can be passed to kernels and to the other
@@ -43,3 +50,5 @@ void cuda_copy_gpu_to_cpu(float *dst, const float *src, size_t n);
 
 /// @brief Copies @p n floats between two GPU buffers.
 void cuda_copy_gpu_to_gpu(float *dst, const float *src, size_t n);
+
+void cuda_clone(float *dst, const float *src, size_t n);

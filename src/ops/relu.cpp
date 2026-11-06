@@ -1,4 +1,5 @@
 #include "ops/relu.hpp"
+#include "cpu/relu.hpp"
 #include <stdexcept>
 
 // Computes C = relu(A) = max(0, A), element-wise.
@@ -14,20 +15,8 @@ std::shared_ptr<Tensor> ReluOp::forward() {
         throw std::invalid_argument("Input tensor must not be null");
     }
 
-    const float *data = input->data();
-
     Tensor output(input->shape());
-    float *output_data = output.data();
-    const size_t size = input->size();
-
-    // The Tensor constructor already zero-initializes `output`, so only the
-    // positive elements need to be written explicitly; everywhere data[i] <= 0
-    // the output is left at its default 0.
-    for (size_t i = 0; i < size; ++i) {
-        if (data[i] > 0.0f) {
-            output_data[i] = data[i];
-        }
-    }
+    cpu_relu(input->data(), output.data(), input->size());
 
     if (input->requires_grad()) {
         output.set_requires_grad(true);
@@ -57,21 +46,9 @@ void ReluOp::backward(std::shared_ptr<Tensor> grad) const {
         throw std::invalid_argument("Input tensor must not be null");
     }
 
-    const float *data = input->data();
-
     if (input->get_grad() == nullptr) {
         input->set_grad(std::make_shared<Tensor>(input->shape()));
     }
 
-    float *input_grad = input->get_grad()->data();
-    const float *grad_data = grad->data();
-    const size_t size = input->size();
-
-    for (size_t i = 0; i < size; ++i) {
-        // Route the gradient through only where the input was positive
-        // (the "gate" left open by relu's derivative).
-        if (data[i] > 0.0f) {
-            input_grad[i] += grad_data[i];
-        }
-    }
+    cpu_relu_backward(input->data(), grad->data(), input->get_grad()->data(), input->size());
 }

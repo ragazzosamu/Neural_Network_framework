@@ -1,4 +1,5 @@
 #include "optimizer/adam.hpp"
+#include "cpu/adam.hpp"
 
 void Adam::step() {
 
@@ -35,21 +36,6 @@ void Adam::step() {
         auto &m_t = m[index];
         auto &v_t = v[index];
 
-        float *m_data = m_t->data();
-        float *v_data = v_t->data();
-        const float *grad_data = grad->data();
-        float *param_data = param->data();
-        const size_t size = param->size();
-
-        for (size_t i = 0; i < size; ++i) {
-            m_data[i] = beta1 * m_data[i] + (1 - beta1) * grad_data[i];
-            v_data[i] = beta2 * v_data[i] + (1 - beta2) * grad_data[i] * grad_data[i];
-        }
-
-        // param -= lr * m_hat / (sqrt(v_hat) + epsilon), with the 1 / (1 - beta1^t)
-        // of m_hat folded into step_size and sqrt(v_hat) = sqrt(v) / sqrt(1 - beta2^t).
-        for (size_t i = 0; i < size; ++i) {
-            param_data[i] -= step_size * m_data[i] / (std::sqrt(v_data[i]) / sqrt_bias_correction2 + epsilon);
-        }
+        cpu_adam_step(grad->data(), param->data(), m_t->data(), v_t->data(), param->size(), beta1, beta2, step_size, sqrt_bias_correction2, epsilon);
     }
 }
