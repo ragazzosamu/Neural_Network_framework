@@ -1,349 +1,174 @@
 # Neural Network Framework
 
-A small C++ framework for building and experimenting with neural networks.
-The repository is mainly intended for learning, experimentation, and documenting
-the development process through practical examples.
-
-## Repository Layout
-
-- `include/`: public headers.
-- `src/`: framework implementation.
-- `tests/`: automated Catch2 tests for tensors, operations, losses, modules, and optimizers.
-- `examples/cpp/`: standalone C++ examples such as XOR and MNIST experiments.
-- `examples/python/`: Python counterparts used to compare or inspect experiments.
-- `examples/data/mnist/`: local directory for the MNIST binary dataset file (ignored by Git).
-- `docs/`: additional project documentation.
-- `weights/`: generated model weights. This directory is ignored by Git.
-- `gradients/`: generated gradient files. This directory is ignored by Git.
-- `build/`: local CMake build directory. It is not required in a fresh checkout.
+A small C++20 framework for building and training neural networks, written
+from scratch for learning: tensors with autograd, layers (Linear, Conv2D,
+ReLU), losses, optimizers (SGD, Adam), CPU kernels and, optionally, CUDA
+kernels for the GPU (matrix products with cuBLAS).
 
 ## Requirements
 
-- C++20 compiler
-- CMake 3.15 or newer
-- Git
+- CMake 3.24 or newer
+- A C++20 compiler: Visual Studio 2022 (MSVC) on Windows, GCC on Linux
+- Git and an internet connection for the first configuration: CMake downloads
+  Catch2, Google Benchmark and (optionally) OpenBLAS.
+- Optional, for the GPU: an NVIDIA GPU and the
+  [CUDA Toolkit](https://developer.nvidia.com/cuda-downloads) (tested with 13.4).
+  On Windows nvcc only works with the Visual Studio generator, not with MinGW
+  or Ninja.
 
-The CMake configuration downloads Catch2 and Google Benchmark through CMake's
-`FetchContent`, so the first configuration requires an internet connection.
+CUDA is used automatically when CMake finds the CUDA Toolkit; without it the
+project builds for the CPU only and the GPU tests are skipped.
+
+## Quick start
+
+**Windows** (PowerShell, from the repository root):
+
+```powershell
+cmake -S . -B build -G "Visual Studio 17 2022"
+cmake --build build --config Release
+.\build\Release\CudaTest.exe
+```
+
+**Linux**:
+
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j"$(nproc)"
+./build/CudaTest
+```
+
+The CMake output says `CUDA: ON` or `CUDA: OFF (CPU only)`. Add
+`-DNN_USE_CUDA=OFF` to the first command to build for the CPU only even when
+CUDA is installed. The CUDA kernels are compiled for the GPU of the build
+machine; for a specific GPU add `-DCMAKE_CUDA_ARCHITECTURES=89`
+(89 = RTX 40xx, 86 = RTX 30xx, 75 = RTX 20xx).
+
+## Running on the GPU
+
+Tensors are on the CPU unless you create or move them on `Device::CUDA`; every
+operation runs on the device of its inputs, and its output and gradients stay
+there:
+
+```cpp
+Linear layer(784, 128);
+layer.to(Device::CUDA);                     // move the parameters to the GPU
+auto x = std::make_shared<Tensor>(shape, data, false, Device::CUDA); // copies data to the GPU
+auto y = layer.forward(x);                  // runs on the GPU
+y->to(Device::CPU);                         // back to the CPU, e.g. to print it
+```
+
+Create the optimizer after moving the model. On the GPU the operations
+support contiguous tensors and the shapes used by Linear and Conv2D; the
+others throw an exception that says so.
+
+## Tests
+
+Every test suite is a separate executable (on Windows they are in
+`build\Release\` and end in `.exe`):
+
+| Executable | What it tests |
+|---|---|
+| `TensorTest` | tensors: shapes, views, devices |
+| `OperationTest` | the operations on the CPU, forward and backward |
+| `LossTest` | MSE and cross-entropy losses |
+| `ModuleTest` | layers: Linear, Conv2D, ReLU, Sequential |
+| `OptimizerTest` | SGD and Adam |
+| `CudaTest` | every CUDA kernel against its CPU version (skipped without a GPU) |
+
+To run a single group of tests, pass a Catch2 tag, for example
+`CudaTest "[matmul]"`.
 
 ## Examples
 
-The executable examples live under `examples/cpp/` and the comparison scripts
-under `examples/python/`:
+### MNIST
 
-```bash
-./build/xor
-./build/mnist
-```
-
-On Windows:
+Download the MNIST binary files from
+[Kaggle](https://www.kaggle.com/datasets/hojjatk/mnist-dataset) and put them in
+`examples/data/mnist/` (the folder is in the repository, the files are ignored
+by Git). Then:
 
 ```powershell
-.\build\Release\xor.exe
 .\build\Release\mnist.exe
 ```
 
-The MNIST example expects the binary dataset to be placed under
-`examples/data/mnist/`. The files are intentionally ignored by Git to keep the
-repository lightweight. The dataset was sourced from
-https://www.kaggle.com/datasets/hojjatk/mnist-dataset.
+### MNIST benchmark
 
-The folder itself remains tracked via the `.gitkeep` placeholder, so the path is
-present in the repo without committing the downloaded binary files.
+`benchmarc_mnist` trains and tests the MNIST models and prints the metrics and
+the time spent in the model (data loading is not timed). It is configured with
+environment variables:
 
-## Build
-
-From the repository root:
-
-```bash
-cmake -S . -B build
-cmake --build build
-```
-
-For a Release build on Windows with Visual Studio:
+| Variable | Meaning |
+|---|---|
+| `BENCH_MODEL` | `linear`, `conv` or `all` (default) |
+| `BENCH_SEED` | fixed initial weights, e.g. `42`: same results on every run |
+| `BENCH_MAX_BATCHES` | stop after this many batches (default: all) |
 
 ```powershell
-cmake -S . -B build
-cmake --build build --config Release
+$env:BENCH_MODEL = "conv"; $env:BENCH_SEED = "42"
+.\build\Release\benchmarc_mnist.exe
 ```
 
-To build with OpenBLAS using an existing local installation:
+```bash
+BENCH_MODEL=conv BENCH_SEED=42 ./build/benchmarc_mnist
+```
+
+To compare two builds, use the same settings and the median of a few runs.
+
+### XOR
 
 ```powershell
-cmake -B build -DNN_USE_OPENBLAS=ON -DNN_FETCH_OPENBLAS=OFF -DOPENBLAS_ROOT="C:/libs/openblas"
-cmake --build build
+.\build\Release\xor.exe
 ```
 
-The OpenBLAS installation must contain `include/cblas.h` and the corresponding
-library under `lib/`. The library architecture must match the selected Visual
-Studio architecture: use an x64 OpenBLAS library for an x64 build.
+It trains a tiny network and writes its initial weights to
+`weights/xor_weights.csv` and its gradients to `gradients/gradients_cpp.json`.
+`examples/python/xor.py` (needs `pip install torch pandas`) recomputes the same
+gradients with PyTorch, to check them against the C++ ones.
 
-### Target CPU (SIMD vectorization)
+## Build options
 
-By default the compiler targets a generic x86-64 CPU, so auto-vectorized loops
-use SSE2 only (4 floats per instruction). With GCC/Clang, `NN_MARCH` sets the
-`-march=` value for the project's own code (dependencies are not affected):
+Pass them to the first `cmake -S . -B build` command.
+
+| Option | Default | Effect |
+|---|---|---|
+| `NN_USE_OPENBLAS` | `OFF` | CPU matrix products with OpenBLAS |
+| `NN_FETCH_OPENBLAS` | `ON` | download OpenBLAS; `OFF` + `OPENBLAS_ROOT=<path>` uses a local installation (`include/cblas.h`, `lib/`) |
+| `NN_MARCH` | empty | GCC/Clang only: `-march` for the CPU code, e.g. `native` (all SIMD extensions of this CPU) or `haswell` (AVX2, works with Valgrind) |
+| `NN_USE_CUDA` | `ON` if the CUDA Toolkit is found | build the CUDA kernels; `OFF` = CPU only |
+| `CMAKE_CUDA_ARCHITECTURES` | `native` | GPU architecture of the CUDA kernels |
+
+## Profiling (Linux / WSL)
+
+`scripts/profile_mnist_callgrind.sh` runs the MNIST benchmark under Callgrind
+on a couple of batches and writes the hottest functions to
+`callgrind-results/`:
 
 ```bash
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DNN_MARCH=native
-cmake --build build
-```
-
-- `native`: every SIMD extension of the build machine (e.g. AVX2, AVX-512).
-  The executables may not run on a different CPU.
-- `haswell`: AVX2 without AVX-512. Use it for Callgrind builds, since Valgrind
-  does not support AVX-512 instructions.
-
-## Run the Tests
-
-The test programs are built as separate executables. On Linux or macOS:
-
-```bash
-./build/TensorTest
-./build/OperationTest
-./build/LossTest
-./build/ModuleTest
-./build/OptimizerTest
-```
-
-On Windows:
-
-```powershell
-.\build\Release\TensorTest.exe
-.\build\Release\OperationTest.exe
-.\build\Release\LossTest.exe
-.\build\Release\ModuleTest.exe
-.\build\Release\OptimizerTest.exe
-```
-
-These are the tests executed by the GitHub Actions workflow in
-`.github/workflows/ci.yml` on Linux and Windows.
-
-## XOR Experiment
-
-`XORTest` is a standalone training experiment rather than part of the CI test
-suite. It is useful for manually checking the complete training flow and for
-creating the files used by the optional Python script.
-
-After building, run it manually:
-
-```bash
-./build/XORTest
-```
-
-On Windows:
-
-```powershell
-.\build\Release\XORTest.exe
-```
-
-The experiment writes the initial weights to `weights/xor_weights.csv` and the
-resulting C++ gradients to `gradients/gradients_cpp.json`.
-
-## Profiling
-
-On Linux, profile the complete XOR training flow before optimizing it. The
-script builds `XORTest` in Release mode when requested, runs `perf stat`, and
-then writes a sampled hotspot report:
-
-```bash
-BUILD_DIR=build-linux bash scripts/profile.sh perf --build
-```
-
-When using WSL from a Windows checkout, install the Linux toolchain inside WSL
-and use a separate build directory from the existing Visual Studio build:
-
-```bash
-sudo apt update
-sudo apt install cmake g++ linux-tools-generic
-BUILD_DIR=build-linux bash scripts/profile.sh perf --build
-```
-
-Reports are saved under `profiling/`. Increase the statistical sample size
-with `PROFILE_RUNS=10 bash scripts/profile.sh perf`. If `perf` is unavailable,
-use Callgrind instead:
-
-```bash
+cmake -S . -B build-profile -DCMAKE_BUILD_TYPE=RelWithDebInfo -DNN_MARCH=haswell -DNN_USE_CUDA=OFF
+cmake --build build-profile -j"$(nproc)"
 sudo apt install valgrind
-BUILD_DIR=build-linux bash scripts/profile.sh callgrind --build
+BENCH_MODEL=conv BUILD_DIR=build-profile bash scripts/profile_mnist_callgrind.sh
 ```
 
-`XORTest` is intentionally used because it exercises forward, loss,
-backpropagation, and optimizer code. Its workload is small, so for more stable
-hotspot percentages repeat the profiling command or replace the executable
-with a longer experiment after the first measurement.
+Callgrind slows the program down a lot: use it for the share of instructions
+per function, and the normal Release build for timings. In WSL, build in the
+Linux filesystem (e.g. `~/Neural_Network_framework`), not under `/mnt/c`, which
+is much slower.
 
-## MNIST Benchmark: Naive vs OpenBLAS
+## Project layout
 
-`benchmarc_mnist` compares the framework's linear and convolutional MNIST
-models. Select a model with `BENCH_MODEL=linear`, `BENCH_MODEL=conv`, or
-`BENCH_MODEL=all` (the default). The benchmark prints the model's training and
-test metrics and elapsed model time. Batch loading happens before the timer
-starts, so these elapsed times measure model execution rather than dataset
-loading.
-
-For a fair comparison, build both variants with the same compiler, build type,
-model, and batch settings. On Linux or WSL, configure separate Release builds:
-
-```bash
-cmake -S . -B build-wsl-naive \
-  -DCMAKE_BUILD_TYPE=Release \
-  -DNN_USE_OPENBLAS=OFF
-cmake --build build-wsl-naive -j"$(nproc)"
-
-cmake -S . -B build-wsl-openblas \
-  -DCMAKE_BUILD_TYPE=Release \
-  -DNN_USE_OPENBLAS=ON
-cmake --build build-wsl-openblas -j"$(nproc)"
-```
-
-OpenBLAS is fetched by CMake by default when `NN_USE_OPENBLAS=ON`. The first
-configuration therefore needs network access. Run each version several times
-and compare the median elapsed time; the first run may include one-time system
-effects. For example, to time the convolutional model five times per build:
-
-```bash
-for build in build-wsl-naive build-wsl-openblas; do
-  echo "=== $build ==="
-  for run in 1 2 3 4 5; do
-    echo "Run $run"
-    BENCH_MODEL=conv OPENBLAS_NUM_THREADS=1 \
-      "./$build/benchmarc_mnist"
-  done
-done
-```
-
-Use `BENCH_MODEL=linear` to compare the linear model, or `BENCH_MODEL=all` to
-run both. Set `BENCH_SEED` (for example `BENCH_SEED=42`) to start every run
-from the same initial weights: runs of the same build then give the same loss
-and accuracy, and different builds (naive, OpenBLAS, GPU) can be compared on
-their results as well as on their times. Without it, each run uses a random
-seed. By default, the benchmark uses all batches. To shorten a run, set
-`BENCH_MAX_BATCHES`, but use the same value for both builds and record it with
-the results. OpenBLAS thread count should also be held constant; use
-`OPENBLAS_NUM_THREADS=1` for a single-thread comparison.
-
-### Callgrind instruction percentages (OpenBLAS only)
-
-Run the normal Release timing comparison above first. Those wall-clock times
-are the naive-versus-OpenBLAS comparison. Callgrind is a separate profiling
-run: it instruments execution and makes it much slower, so do not use its
-elapsed time in the comparison. In this workflow, collect Callgrind
-percentages only for OpenBLAS.
-
-Build the OpenBLAS variant with debug information, then install Valgrind if
-needed:
-
-```bash
-cmake -S . -B build-wsl-openblas-profile \
-  -DCMAKE_BUILD_TYPE=RelWithDebInfo \
-  -DNN_USE_OPENBLAS=ON
-cmake --build build-wsl-openblas-profile -j"$(nproc)"
-
-sudo apt update
-sudo apt install valgrind
-```
-
-Profile the same model used for the timing comparison (this example uses the
-convolutional model):
-
-```bash
-BENCH_MODEL=conv \
-BUILD_DIR=build-wsl-openblas-profile \
-CALLGRIND_OUT_DIR=callgrind-results-openblas \
-bash scripts/profile_mnist_callgrind.sh
-```
-
-The script sets `BENCH_MAX_BATCHES=2` and uses one OpenBLAS thread by default
-to keep profiling manageable; the batch limit applies only if the benchmark
-reads that environment variable. It saves `report-self.txt` and
-`report-inclusive.txt` under `callgrind-results-openblas/`. Self percentages
-count work attributed directly to a function. Inclusive percentages include
-that function and its callees, so nested inclusive percentages must not be
-added together. Record the model and profiling batch limit with the top
-percentages, separately from the naive and OpenBLAS Release timing results.
-These percentages describe the instruction profile, not elapsed-time shares.
-
-### WSL or Windows?
-
-Run timing comparisons and profiling in WSL (or native Linux), not in a
-Windows/Visual Studio build:
-
-- `NN_MARCH` is applied only with GCC/Clang. With MSVC it is ignored (CMake
-  prints a warning), so a native-vs-generic comparison is not possible there.
-- Valgrind/Callgrind and `scripts/profile_mnist_callgrind.sh` are Linux-only.
-  The Visual Studio profiler produces a different report that cannot be
-  compared with the Callgrind results.
-- Before/after comparisons are only meaningful with the same compiler and
-  environment: switching from GCC to MSVC would mix the effect of the code
-  changes with the effect of the compiler.
-
-WSL2 runs the code directly on the CPU, and the benchmark only computes in
-memory, so its timings are representative of Linux. Always compare WSL builds
-with WSL builds, never a WSL timing with a Windows one. Build and run in the
-Linux-side copy described below rather than under `/mnt/c`: every file access
-under `/mnt/c` goes through the Windows filesystem, which makes compiling
-(especially OpenBLAS) much slower.
-
-### Working from a Windows checkout in WSL
-
-For longer builds and runs, a copy in WSL's Linux filesystem (for example
-`~/Neural_Network_framework`) is usually preferable to building under
-`/mnt/c`. From the WSL shell, copy the repository while excluding generated
-build and profiling output:
-
-```bash
-sudo apt update
-sudo apt install rsync cmake g++ make git
-mkdir -p "$HOME/Neural_Network_framework"
-rsync -a \
-  --exclude='/build*/' \
-  --exclude='/callgrind-results*/' \
-  "/mnt/c/Users/Samuele Ragazzo/Desktop/Neural_Network_framework/" \
-  "$HOME/Neural_Network_framework/"
-cd "$HOME/Neural_Network_framework"
-git status --short --branch
-```
-
-This copies the current working tree, including its `.git` directory and
-uncommitted tracked changes, while leaving the Windows original in place.
-Ignored files such as the local MNIST dataset are copied too unless excluded.
-Build in this Linux-side copy using the commands above. Since the two copies
-are independent, commits made in one are not automatically present in the
-other; push/pull or copy changes deliberately when you want to synchronize.
-
-## Optional Python Comparison
-
-The script in `examples/python/xor.py` loads the generated weights into a
-small PyTorch model and writes the Python gradients to
-`gradients/gradients_python.json`.
-
-Install the optional dependencies in your Python environment:
-
-```bash
-python -m pip install torch pandas
-```
-
-Then run:
-
-```bash
-python examples/python/xor.py
-```
-
-Run `XORTest` first so that `weights/xor_weights.csv` exists.
-
-## Continuous Integration
-
-GitHub Actions builds the project and runs the five automated test executables
-on Ubuntu and Windows. The XOR experiment is intentionally excluded because it
-is a manual experiment that produces local output files rather than a focused,
-deterministic unit-test result.
+| Folder | Contents |
+|---|---|
+| `include/core`, `src/core` | `Tensor` (buffer on CPU or GPU, autograd) and devices |
+| `include/ops`, `src/ops` | operations: check shapes, allocate outputs, pick the CPU or CUDA kernel |
+| `include/cpu`, `src/cpu` | CPU kernels: the loops on raw buffers, one file per operation |
+| `include/cuda`, `src/cuda` | CUDA kernels and GPU memory, one file per operation; `no_cuda_*.cpp` replace them in a CPU-only build |
+| `include/nn`, `src/nn` | layers |
+| `include/optimizer`, `src/optimizer` | SGD and Adam |
+| `tests/` | Catch2 tests |
+| `examples/` | MNIST and XOR examples, Python comparison |
 
 ## Articles
 
-The technical background and implementation decisions will be described in
-separate Medium articles. This README is intentionally focused on using the
-repository rather than explaining the underlying mathematics or architecture.
-
-- Article 1: https://medium.com/@ragazzosamuele7/from-zero-to-backprop-building-a-neural-network-framework-in-c-150677a84112?sharedUserId=ragazzosamuele7
+- Article 1: [From zero to backprop: building a neural network framework in C++](https://medium.com/@ragazzosamuele7/from-zero-to-backprop-building-a-neural-network-framework-in-c-150677a84112?sharedUserId=ragazzosamuele7)
 - Article 2: _coming soon_

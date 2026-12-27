@@ -1,5 +1,6 @@
 #include "ops/softmax.hpp"
 #include "cpu/softmax.hpp"
+#include "cuda/softmax.hpp"
 #include <stdexcept>
 
 // Computes softmax(x) along the last dimension, applied independently to
@@ -26,12 +27,7 @@ std::shared_ptr<Tensor> SoftmaxOp::forward() {
         throw std::invalid_argument("Input tensor must have at least 1 dimension");
     }
 
-    // The output buffer is created here so that it can be shared, without
-    // copying, with saved_output below (see the end of this function).
     size_t total_size = input->size();
-    std::shared_ptr<float[]> output_buffer(new float[total_size]);
-    Tensor output(shape, output_buffer);
-    float *output_data = output.data();
 
     // Softmax is applied to each row independently: in the common case the
     // input is a single row (a vector), but for a transformer it's typically
@@ -45,6 +41,34 @@ std::shared_ptr<Tensor> SoftmaxOp::forward() {
     }
 
     size_t operation_number = total_size / row_length;
+
+    if (input->device() == Device::CUDA) {
+        // The kernel walks the rows with flat indices: only valid for a contiguous input.
+        if (!input->is_contiguous()) {
+            throw std::runtime_error("SoftmaxOp: non-contiguous inputs are not supported on CUDA yet");
+        }
+
+        Tensor output(shape, false, Device::CUDA);
+        cuda_softmax(data, output.data(), operation_number, row_length);
+
+        // Same caching as on the CPU (see below): copying a Tensor shares its
+        // buffer, so saved_output points to the same GPU memory. The copy is
+        // taken before the operation is attached, so it holds no reference to
+        // this op (no cycle).
+        saved_output = std::make_shared<Tensor>(output);
+
+        if (input->requires_grad()) {
+            output.set_requires_grad(true);
+            output.set_operation(shared_from_this());
+        }
+        return std::make_shared<Tensor>(std::move(output));
+    }
+
+    // The output buffer is created here so that it can be shared, without
+    // copying, with saved_output below (see the end of this function).
+    std::shared_ptr<float[]> output_buffer(new float[total_size]);
+    Tensor output(shape, output_buffer);
+    float *output_data = output.data();
 
     cpu_softmax(data, output_data, operation_number, row_length);
 
@@ -91,8 +115,11 @@ void SoftmaxOp::backward(std::shared_ptr<Tensor> grad) const {
         throw std::invalid_argument("backward() called before forward(): no saved output available");
     }
 
+    if (grad->device() != input->device()) {
+        throw std::invalid_argument("Gradient and input tensors are on different devices");
+    }
     if (input->get_grad() == nullptr) {
-        input->set_grad(std::make_shared<Tensor>(input->shape()));
+        input->set_grad(std::make_shared<Tensor>(input->shape(), true, input->device()));
     }
 
     std::vector<size_t> shape = input->shape();
@@ -110,5 +137,12 @@ void SoftmaxOp::backward(std::shared_ptr<Tensor> grad) const {
 
     size_t operation_number = input->size() / row_length;
 
-    cpu_softmax_backward(saved_output->data(), grad->data(), input->get_grad()->data(), operation_number, row_length);
+    if (input->device() == Device::CUDA) {
+        if (!grad->is_contiguous() || !input->get_grad()->is_contiguous()) {
+            throw std::runtime_error("SoftmaxOp: non-contiguous gradients are not supported on CUDA yet");
+        }
+        cuda_softmax_backward(saved_output->data(), grad->data(), input->get_grad()->data(), operation_number, row_length);
+    } else {
+        cpu_softmax_backward(saved_output->data(), grad->data(), input->get_grad()->data(), operation_number, row_length);
+    }
 }

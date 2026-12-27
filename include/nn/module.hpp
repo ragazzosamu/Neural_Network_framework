@@ -70,6 +70,20 @@ class Module {
      *         (@ref params) followed by the parameters of each sub-module,
      *         in registration order.
      */
+    /**
+     * @brief Moves every parameter of this module and of its sub-modules (and
+     *        their gradients) to @p device, in place: the optimizers that hold
+     *        them keep working on the moved tensors.
+     *
+     * Create the optimizer after calling to(), or before the first step():
+     * Adam allocates its moments on the parameters' device at the first step.
+     */
+    void to(Device device) {
+        for (const auto &param : parameters()) {
+            param->to(device);
+        }
+    }
+
     virtual std::vector<std::shared_ptr<Tensor>> parameters() const {
 
         std::vector<std::shared_ptr<Tensor>> all_params = params;

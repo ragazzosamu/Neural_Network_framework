@@ -1,18 +1,17 @@
 #pragma once
 #include <cstddef>
 
-// CUDA kernels of MatMulOp (C = A @ B). Plain C++ header: the kernels live in
-// src/cuda/matmul.cu, here there are only the host-side launchers.
+// Matrix products of MatMulOp (C = A @ B) on the GPU, done with cuBLAS.
+// Plain C++ header: the implementation is in src/cuda/matmul.cu.
 //
 // Every pointer is a GPU address (cuda_alloc / Tensor::data() on Device::CUDA).
 // Every buffer is contiguous, row-major and already allocated.
-// Every function throws std::runtime_error if a CUDA call fails.
+// Every function throws std::runtime_error if a CUDA or cuBLAS call fails.
 
 /**
  * @brief Batched matrix product: for every z in [0, batch),
  *        C[z] = A[z] @ B[z], with A[z] of H x K, B[z] of K x W and C[z] of H x W.
  *
- * One thread computes one element of C (naive kernel, no shared memory).
  * c is overwritten, so it does not need to be zero-initialized.
  *
  * Common uses:
@@ -45,7 +44,7 @@ void cuda_matmul(float *a, float *b, float *c, size_t B_size_a, size_t B_size_b,
  * overwritten. A gradient with batch stride 0 (an operand shared by the whole
  * batch, e.g. the Conv2D weights) receives the sum over all the batch.
  *
- * Launches the backward kernel twice: once for grad_A, once for grad_B.
+ * Two cuBLAS products: one for grad_A, one for grad_B.
  */
 void cuda_matmul_backward(float *a, float *b, float *grad_a, float *grad_b, float *grad_c, size_t B_size_a, size_t B_size_b, size_t K, size_t W,
                           size_t H, size_t batch);

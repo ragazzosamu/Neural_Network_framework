@@ -8,14 +8,33 @@ if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
     set(CMAKE_CUDA_ARCHITECTURES native)
 endif()
 
-# CUDA is required: the .cu files are compiled by nvcc, which on Windows only
-# works with MSVC (use the Visual Studio generator, not MinGW).
-project(Neural_Networks_framework VERSION 1.0 LANGUAGES CXX CUDA)
+project(Neural_Networks_framework VERSION 1.0 LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
-set(CMAKE_CUDA_STANDARD 20)
-set(CMAKE_CUDA_STANDARD_REQUIRED ON)
-find_package(CUDAToolkit REQUIRED) # CUDA::cudart
+
+# CUDA is optional. ON by default when a CUDA compiler is found: the .cu files
+# are compiled by nvcc, which on Windows only works with MSVC (use the Visual
+# Studio generator, not MinGW). OFF: the CUDA functions are replaced by stubs
+# (src/cuda/no_cuda_*.cpp), everything runs on the CPU and the GPU tests are
+# skipped.
+include(CheckLanguage)
+check_language(CUDA)
+if(CMAKE_CUDA_COMPILER)
+    set(NN_CUDA_FOUND ON)
+else()
+    set(NN_CUDA_FOUND OFF)
+endif()
+option(NN_USE_CUDA "Build the CUDA kernels (needs the CUDA Toolkit)" ${NN_CUDA_FOUND})
+
+if(NN_USE_CUDA)
+    enable_language(CUDA)
+    set(CMAKE_CUDA_STANDARD 20)
+    set(CMAKE_CUDA_STANDARD_REQUIRED ON)
+    find_package(CUDAToolkit REQUIRED) # CUDA::cudart, CUDA::cublas
+    message(STATUS "CUDA: ON")
+else()
+    message(STATUS "CUDA: OFF (CPU only)")
+endif()
 include(FetchContent)
 
 # Keep every FetchContent dependency inside the selected build directory.
@@ -67,13 +86,17 @@ endif()
 
 add_library(tensor_lib
             src/core/tensor.cpp
-            src/core/rng.cpp
-            src/cuda/memory.cu)
+            src/core/rng.cpp)
 target_include_directories(tensor_lib PUBLIC include)
 target_link_libraries(tensor_lib PUBLIC nn_arch_flags)
-# The CUDA runtime is used only inside the .cu files: the headers in
-# include/cuda/ are plain C++, so nothing else needs the CUDA headers.
-target_link_libraries(tensor_lib PRIVATE CUDA::cudart)
+if(NN_USE_CUDA)
+    target_sources(tensor_lib PRIVATE src/cuda/memory.cu)
+    # The CUDA runtime is used only inside the .cu files: the headers in
+    # include/cuda/ are plain C++, so nothing else needs the CUDA headers.
+    target_link_libraries(tensor_lib PRIVATE CUDA::cudart)
+else()
+    target_sources(tensor_lib PRIVATE src/cuda/no_cuda_memory.cpp)
+endif()
 
 # Kernels: the loops on raw buffers, one file per op, called by the ops and
 # the optimizers. They know nothing about Tensor. The ops validate the
@@ -94,15 +117,26 @@ target_include_directories(cpu_kernels_lib PUBLIC include)
 # The hot loops live here, so they must get the -march flag too.
 target_link_libraries(cpu_kernels_lib PUBLIC nn_arch_flags)
 
-add_library(cuda_kernels_lib
-            src/cuda/matadd.cu
-            src/cuda/matmul.cu
-            src/cuda/relu.cu)
+if(NN_USE_CUDA)
+    add_library(cuda_kernels_lib
+                src/cuda/matadd.cu
+                src/cuda/matmul.cu
+                src/cuda/relu.cu
+                src/cuda/softmax.cu
+                src/cuda/crossentropy.cu
+                src/cuda/mean.cu
+                src/cuda/mse.cu
+                src/cuda/im2col.cu
+                src/cuda/elementwise.cu
+                src/cuda/optimizer.cu)
+    # As for tensor_lib: the CUDA runtime is used only inside the .cu files.
+    target_link_libraries(cuda_kernels_lib PRIVATE CUDA::cudart CUDA::cublas)
+else()
+    add_library(cuda_kernels_lib src/cuda/no_cuda_kernels.cpp)
+endif()
 target_include_directories(cuda_kernels_lib PUBLIC include)
 # cuda_sm_count() comes from tensor_lib (src/cuda/memory.cu).
 target_link_libraries(cuda_kernels_lib PUBLIC tensor_lib)
-# As for tensor_lib: the CUDA runtime is used only inside the .cu files.
-target_link_libraries(cuda_kernels_lib PRIVATE CUDA::cudart)
 
 add_library(operations_lib
             src/ops/matadd.cpp
@@ -204,7 +238,7 @@ add_library(optimizer_lib
             src/optimizer/adam.cpp)
 target_include_directories(optimizer_lib PUBLIC include)
 target_link_libraries(optimizer_lib PUBLIC tensor_lib)
-target_link_libraries(optimizer_lib PRIVATE cpu_kernels_lib)
+target_link_libraries(optimizer_lib PRIVATE cpu_kernels_lib cuda_kernels_lib)
 
 add_executable(TensorTest tests/test_tensor.cpp)
 target_link_libraries(TensorTest PRIVATE tensor_lib)
@@ -230,7 +264,7 @@ target_link_libraries(OptimizerTest PRIVATE Catch2::Catch2WithMain)
 # GPU tests: they compare the CUDA kernels with the CPU ones, and are skipped
 # when no CUDA GPU is available.
 add_executable(CudaTest tests/test_cuda.cpp)
-target_link_libraries(CudaTest PRIVATE operations_lib tensor_lib)
+target_link_libraries(CudaTest PRIVATE optimizer_lib nn_lib loss_lib operations_lib tensor_lib)
 target_link_libraries(CudaTest PRIVATE Catch2::Catch2WithMain)
 
 add_executable(xor examples/cpp/xor.cpp)

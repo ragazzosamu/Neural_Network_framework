@@ -1,5 +1,6 @@
 #include "ops/col2im.hpp"
 #include "cpu/elementwise.hpp"
+#include "cuda/elementwise.hpp"
 #include <stdexcept>
 
 col2ImOp::col2ImOp(std::vector<std::shared_ptr<Tensor>> inputs, size_t output_height, size_t output_width)
@@ -24,8 +25,17 @@ std::shared_ptr<Tensor> col2ImOp::forward() {
         throw std::invalid_argument("Input shape does not match Col2ImOp output dimensions");
     }
 
-    auto output = std::make_shared<Tensor>(std::vector<size_t>{input->shape()[0], input->shape()[1], output_height, output_width});
-    cpu_copy(input->data(), output->data(), input->size());
+    auto output = std::make_shared<Tensor>(std::vector<size_t>{input->shape()[0], input->shape()[1], output_height, output_width}, true,
+                                           input->device());
+    if (input->device() == Device::CUDA) {
+        // The copy walks the buffer with a flat index: only valid for a contiguous input.
+        if (!input->is_contiguous()) {
+            throw std::runtime_error("Col2ImOp: non-contiguous inputs are not supported on CUDA yet");
+        }
+        cuda_copy(input->data(), output->data(), input->size());
+    } else {
+        cpu_copy(input->data(), output->data(), input->size());
+    }
 
     if (input->requires_grad()) {
         output->set_requires_grad(true);
@@ -53,9 +63,19 @@ void col2ImOp::backward(std::shared_ptr<Tensor> grad) const {
         throw std::invalid_argument("Gradient shape does not match Col2ImOp output");
     }
 
+    if (grad->device() != input->device()) {
+        throw std::invalid_argument("Gradient and input tensors are on different devices");
+    }
     if (input->get_grad() == nullptr) {
-        input->set_grad(std::make_shared<Tensor>(input->shape()));
+        input->set_grad(std::make_shared<Tensor>(input->shape(), true, input->device()));
     }
 
-    cpu_accumulate(grad->data(), input->get_grad()->data(), input->size());
+    if (input->device() == Device::CUDA) {
+        if (!grad->is_contiguous() || !input->get_grad()->is_contiguous()) {
+            throw std::runtime_error("Col2ImOp: non-contiguous gradients are not supported on CUDA yet");
+        }
+        cuda_accumulate(grad->data(), input->get_grad()->data(), input->size());
+    } else {
+        cpu_accumulate(grad->data(), input->get_grad()->data(), input->size());
+    }
 }

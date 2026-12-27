@@ -1,5 +1,6 @@
 #include "ops/flatten_convolution_output.hpp"
 #include "cpu/elementwise.hpp"
+#include "cuda/elementwise.hpp"
 
 #include <stdexcept>
 #include <vector>
@@ -28,9 +29,21 @@ void FlattenConvolutionOutputOp::backward(std::shared_ptr<Tensor> grad) const {
     if (!grad || !input) {
         throw std::invalid_argument("FlattenConvolutionOutputOp requires non-null input and gradient");
     }
+    if (grad->device() != input->device()) {
+        throw std::invalid_argument("Gradient and input tensors are on different devices");
+    }
     if (input->get_grad() == nullptr) {
-        input->set_grad(std::make_shared<Tensor>(input->shape()));
+        input->set_grad(std::make_shared<Tensor>(input->shape(), true, input->device()));
     }
 
-    cpu_accumulate(grad->data(), input->get_grad()->data(), input->size());
+    // forward() is a clone() (which works on the GPU for contiguous tensors)
+    // plus a reshape, so only the backward needs a kernel.
+    if (input->device() == Device::CUDA) {
+        if (!grad->is_contiguous() || !input->get_grad()->is_contiguous()) {
+            throw std::runtime_error("FlattenConvolutionOutputOp: non-contiguous gradients are not supported on CUDA yet");
+        }
+        cuda_accumulate(grad->data(), input->get_grad()->data(), input->size());
+    } else {
+        cpu_accumulate(grad->data(), input->get_grad()->data(), input->size());
+    }
 }

@@ -1,5 +1,6 @@
 #include "optimizer/adam.hpp"
 #include "cpu/adam.hpp"
+#include "cuda/optimizer.hpp"
 
 void Adam::step() {
 
@@ -8,8 +9,9 @@ void Adam::step() {
         m.resize(params.size());
         v.resize(params.size());
         for (size_t i = 0; i < params.size(); ++i) {
-            m[i] = std::make_shared<Tensor>(params[i]->shape());
-            v[i] = std::make_shared<Tensor>(params[i]->shape());
+            // The moments live on the device of their parameter.
+            m[i] = std::make_shared<Tensor>(params[i]->shape(), false, params[i]->device());
+            v[i] = std::make_shared<Tensor>(params[i]->shape(), false, params[i]->device());
         }
     }
 
@@ -36,6 +38,15 @@ void Adam::step() {
         auto &m_t = m[index];
         auto &v_t = v[index];
 
-        cpu_adam_step(grad->data(), param->data(), m_t->data(), v_t->data(), param->size(), beta1, beta2, step_size, sqrt_bias_correction2, epsilon);
+        if (param->device() == Device::CUDA) {
+            if (grad->device() != Device::CUDA || m_t->device() != Device::CUDA) {
+                throw std::runtime_error("Adam optimizer: parameter, gradient and moments are on different devices");
+            }
+            cuda_adam_step(grad->data(), param->data(), m_t->data(), v_t->data(), param->size(), beta1, beta2, step_size, sqrt_bias_correction2,
+                           epsilon);
+        } else {
+            cpu_adam_step(grad->data(), param->data(), m_t->data(), v_t->data(), param->size(), beta1, beta2, step_size, sqrt_bias_correction2,
+                          epsilon);
+        }
     }
 }

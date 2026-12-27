@@ -62,17 +62,3 @@ void cuda_copy_gpu_to_cpu(float *dst, const float *src, size_t n) {
 void cuda_copy_gpu_to_gpu(float *dst, const float *src, size_t n) {
     check(cudaMemcpy(dst, src, sizeof(float) * n, cudaMemcpyDeviceToDevice), "cudaMemcpy gpu->gpu");
 }
-
-/*
-__global__ void clone_kernel(float *dst, const float *src, size_t n) {
-    size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
-
-    for(; i < n)
-}
-
-void cuda_clone(float *dst, const float *src, size_t n) {
-    static const unsigned int blocks_limit = max_blocks(clone_kernel);
-    const unsigned int blocks = block_counting(n, blocks_limit);
-}
-    */

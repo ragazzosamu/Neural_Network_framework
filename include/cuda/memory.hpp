@@ -50,5 +50,3 @@ void cuda_copy_gpu_to_cpu(float *dst, const float *src, size_t n);
 
 /// @brief Copies @p n floats between two GPU buffers.
 void cuda_copy_gpu_to_gpu(float *dst, const float *src, size_t n);
-
-void cuda_clone(float *dst, const float *src, size_t n);

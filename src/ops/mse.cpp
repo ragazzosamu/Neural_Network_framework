@@ -1,5 +1,6 @@
 #include "ops/mse.hpp"
 #include "cpu/mse.hpp"
+#include "cuda/mse.hpp"
 #include <stdexcept>
 
 std::shared_ptr<Tensor> MseOp::forward() {
@@ -32,11 +33,22 @@ std::shared_ptr<Tensor> MseOp::forward() {
 
     vector<size_t> loss_shape = shape;
     loss_shape.back() = 1;
-    Tensor loss(loss_shape);
+    if (predicted->device() != target->device()) {
+        throw std::invalid_argument("Predicted and target tensors are on different devices");
+    }
+    Tensor loss(loss_shape, true, predicted->device());
 
     size_t operation_number = predicted->size() / column_number;
 
-    cpu_mse(predicted->data(), target->data(), loss.data(), operation_number, column_number);
+    if (predicted->device() == Device::CUDA) {
+        // The kernels walk the rows with flat indices: only valid for contiguous inputs.
+        if (!predicted->is_contiguous() || !target->is_contiguous()) {
+            throw std::runtime_error("MseOp: non-contiguous inputs are not supported on CUDA yet");
+        }
+        cuda_mse(predicted->data(), target->data(), loss.data(), operation_number, column_number);
+    } else {
+        cpu_mse(predicted->data(), target->data(), loss.data(), operation_number, column_number);
+    }
 
     auto output = std::make_shared<Tensor>(loss);
 
@@ -80,10 +92,20 @@ void MseOp::backward(std::shared_ptr<Tensor> grad) const {
     }
 
     if (predicted->get_grad() == nullptr) {
-        predicted->set_grad(std::make_shared<Tensor>(shape));
+        predicted->set_grad(std::make_shared<Tensor>(shape, true, predicted->device()));
     }
 
     size_t operation_number = predicted->size() / column_number;
 
-    cpu_mse_backward(predicted->data(), target->data(), grad->data(), predicted->get_grad()->data(), operation_number, column_number);
+    if (predicted->device() == Device::CUDA) {
+        if (grad->device() != Device::CUDA || target->device() != Device::CUDA) {
+            throw std::invalid_argument("Gradient, predicted and target tensors are on different devices");
+        }
+        if (!grad->is_contiguous() || !predicted->get_grad()->is_contiguous()) {
+            throw std::runtime_error("MseOp: non-contiguous gradients are not supported on CUDA yet");
+        }
+        cuda_mse_backward(predicted->data(), target->data(), grad->data(), predicted->get_grad()->data(), operation_number, column_number);
+    } else {
+        cpu_mse_backward(predicted->data(), target->data(), grad->data(), predicted->get_grad()->data(), operation_number, column_number);
+    }
 }

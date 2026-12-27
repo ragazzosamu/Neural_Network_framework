@@ -45,3 +45,35 @@ inline unsigned int block_counting(size_t n, unsigned int blocks_limit) {
     //   the kernel makes each thread process more than one element.
     return static_cast<unsigned int>(std::min(needed_blocks, static_cast<size_t>(blocks_limit)));
 }
+
+// ---------- Warp-level reductions ----------
+//
+// The 32 threads of a warp combine their values without shared memory:
+// __shfl_xor_sync lets every thread read the value of another thread of the
+// same warp. At each step a thread adds the value of the thread `offset`
+// lanes away (16, 8, 4, 2, 1), so after 5 steps every thread holds the result
+// of the whole warp. All 32 threads of the warp must call these functions.
+
+constexpr unsigned int WARP_SIZE = 32;
+constexpr unsigned int FULL_WARP = 0xffffffffu; // mask: all 32 threads take part
+
+__device__ inline float warp_sum(float value) {
+    for (unsigned int offset = WARP_SIZE / 2; offset > 0; offset /= 2) {
+        value += __shfl_xor_sync(FULL_WARP, value, offset);
+    }
+    return value;
+}
+
+__device__ inline float warp_max(float value) {
+    for (unsigned int offset = WARP_SIZE / 2; offset > 0; offset /= 2) {
+        value = fmaxf(value, __shfl_xor_sync(FULL_WARP, value, offset));
+    }
+    return value;
+}
+
+// Blocks to launch for a "one warp per row" kernel (softmax, crossentropy,
+// mse): BLOCK_SIZE / 32 = 8 rows per block. rows must be non-zero.
+inline unsigned int blocks_for_rows(size_t rows) {
+    const size_t rows_per_block = BLOCK_SIZE / WARP_SIZE;
+    return static_cast<unsigned int>((rows + rows_per_block - 1) / rows_per_block);
+}

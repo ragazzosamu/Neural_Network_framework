@@ -2,15 +2,28 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <cmath>
+#include <functional>
 #include <memory>
 #include <stdexcept>
 #include <vector>
 
 #include "core/tensor.hpp"
 #include "cuda/memory.hpp"
+#include "loss.hpp"
+#include "nn/linear.hpp"
+#include "ops/col2im.hpp"
+#include "ops/crossentropy.hpp"
+#include "ops/flatten_convolution_output.hpp"
+#include "ops/im2col.hpp"
 #include "ops/matadd.hpp"
 #include "ops/matmul.hpp"
+#include "ops/mean.hpp"
+#include "ops/mse.hpp"
 #include "ops/relu.hpp"
+#include "ops/softmax.hpp"
+#include "ops/weight2col.hpp"
+#include "optimizer/adam.hpp"
+#include "optimizer/sgd.hpp"
 
 using Catch::Approx;
 
@@ -146,6 +159,61 @@ static void check_relu_matches_cpu(const std::vector<size_t> &shape) {
     // A max and a select: the values match exactly.
     require_close(to_host(cpu_output), to_host(gpu_output));
     require_close(to_host(cpu_grad), to_host(gpu_grad));
+}
+
+// Tensor with values in (0.05, 0.95): valid probabilities for
+// CrossEntropyOp (log of a positive number), still all different.
+static std::shared_ptr<Tensor> make_probabilities(const std::vector<size_t> &shape, Device device, float seed, bool requires_grad = true) {
+    auto values = to_host(make_tensor(shape, Device::CPU, seed, false));
+    std::shared_ptr<float[]> data(new float[values.size()]);
+    for (size_t i = 0; i < values.size(); ++i) {
+        data[i] = 0.05f + 0.45f * (values[i] + 1.0f);
+    }
+    return std::make_shared<Tensor>(shape, data, requires_grad, device);
+}
+
+// Runs the same computation on `device` and returns (output, gradient of the
+// input that is checked). Built by each test with the same inputs on both devices.
+using RunOnDevice = std::function<std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>>(Device)>;
+
+// Checks that the CUDA run gives, on the GPU, the same output and gradient as
+// the CPU run. The tolerances cover the different order of the sums (and
+// expf / logf against std::exp / std::log).
+static void check_output_and_grad(const RunOnDevice &run, double epsilon = 1e-5, double margin = 1e-6) {
+    auto [cpu_output, cpu_grad] = run(Device::CPU);
+    auto [gpu_output, gpu_grad] = run(Device::CUDA);
+
+    REQUIRE(gpu_output->device() == Device::CUDA);
+    REQUIRE(gpu_grad->device() == Device::CUDA);
+    REQUIRE(gpu_output->shape() == cpu_output->shape());
+
+    require_close(to_host(cpu_output), to_host(gpu_output), epsilon, margin);
+    require_close(to_host(cpu_grad), to_host(gpu_grad), epsilon, margin);
+}
+
+// Forward + backward of a one-input op made by `make_op`, with an incoming
+// gradient of the output's shape.
+template <typename MakeOp> static RunOnDevice one_input_run(std::vector<size_t> shape, MakeOp make_op) {
+    return [shape, make_op](Device device) {
+        auto input = make_tensor(shape, device, 1.0f);
+        auto op = make_op(input);
+        auto output = op->forward();
+        op->backward(make_tensor(output->shape(), device, 3.0f, false));
+        return std::make_pair(output, input->get_grad());
+    };
+}
+
+// Forward + backward of a loss op (CrossEntropyOp, MseOp): the target is a
+// constant, so only the gradient of the prediction is checked.
+template <typename Op> static RunOnDevice loss_run(std::vector<size_t> shape, bool probabilities) {
+    return [shape, probabilities](Device device) {
+        auto predicted = probabilities ? make_probabilities(shape, device, 1.0f) : make_tensor(shape, device, 1.0f);
+        auto target = probabilities ? make_probabilities(shape, device, 2.0f, false) : make_tensor(shape, device, 2.0f, false);
+        auto op = std::make_shared<Op>(std::vector<std::shared_ptr<Tensor>>{predicted, target});
+        auto loss = op->forward();
+        op->backward(make_tensor(loss->shape(), device, 3.0f, false));
+        return std::make_pair(loss, predicted->get_grad());
+    };
 }
 
 // ---------------------------------------------------------------------------
@@ -319,4 +387,177 @@ TEST_CASE("ReluOp on CUDA rejects a non-contiguous input", "[cuda][operation][re
 
     auto op = std::make_shared<ReluOp>(std::vector<std::shared_ptr<Tensor>>{transposed});
     REQUIRE_THROWS_AS(op->forward(), std::runtime_error);
+}
+
+// ---------------------------------------------------------------------------
+// Softmax, losses and mean on CUDA
+// ---------------------------------------------------------------------------
+
+TEST_CASE("SoftmaxOp on CUDA matches the CPU", "[cuda][operation][softmax]") {
+    REQUIRE_CUDA();
+
+    auto make_softmax = [](const std::shared_ptr<Tensor> &input) {
+        return std::make_shared<SoftmaxOp>(std::vector<std::shared_ptr<Tensor>>{input});
+    };
+
+    // One warp per row: rows shorter than a warp, a few elements per lane, and
+    // many elements per lane.
+    SECTION("Short rows (MNIST classes)") { check_output_and_grad(one_input_run({17, 10}, make_softmax), 1e-4, 1e-6); }
+    SECTION("Rows longer than a warp") { check_output_and_grad(one_input_run({300, 33}, make_softmax), 1e-4, 1e-6); }
+    SECTION("Long rows, 3D input") { check_output_and_grad(one_input_run({4, 16, 1000}, make_softmax), 1e-4, 1e-6); }
+}
+
+TEST_CASE("CrossEntropyOp on CUDA matches the CPU", "[cuda][operation][crossentropy]") {
+    REQUIRE_CUDA();
+
+    SECTION("Short rows") { check_output_and_grad(loss_run<CrossEntropyOp>({32, 10}, true), 1e-4, 1e-5); }
+    SECTION("Long rows") { check_output_and_grad(loss_run<CrossEntropyOp>({100, 1000}, true), 1e-4, 1e-5); }
+}
+
+TEST_CASE("MseOp on CUDA matches the CPU", "[cuda][operation][mse]") {
+    REQUIRE_CUDA();
+
+    SECTION("Short rows") { check_output_and_grad(loss_run<MseOp>({32, 10}, false), 1e-5, 1e-6); }
+    SECTION("Long rows") { check_output_and_grad(loss_run<MseOp>({100, 1000}, false), 1e-4, 1e-6); }
+}
+
+TEST_CASE("MeanOp on CUDA matches the CPU", "[cuda][operation][mean]") {
+    REQUIRE_CUDA();
+
+    auto make_mean = [](const std::shared_ptr<Tensor> &input) { return std::make_shared<MeanOp>(std::vector<std::shared_ptr<Tensor>>{input}); };
+
+    SECTION("One element") { check_output_and_grad(one_input_run({1}, make_mean)); }
+    SECTION("Fewer elements than a block") { check_output_and_grad(one_input_run({100}, make_mean), 1e-4, 1e-6); }
+    // Many blocks, each adding its partial sum with atomicAdd.
+    SECTION("Many blocks") { check_output_and_grad(one_input_run({64, 32, 28, 28}, make_mean), 1e-3, 1e-5); }
+}
+
+// ---------------------------------------------------------------------------
+// Convolution helpers on CUDA
+// ---------------------------------------------------------------------------
+
+TEST_CASE("Im2ColOp on CUDA matches the CPU", "[cuda][operation][im2col]") {
+    REQUIRE_CUDA();
+
+    SECTION("3 x 3 kernel, padding 1, stride 1 (the usual Conv2D)") {
+        check_output_and_grad(one_input_run({2, 3, 9, 11}, [](const std::shared_ptr<Tensor> &input) {
+            return std::make_shared<im2ColOp>(std::vector<std::shared_ptr<Tensor>>{input}, 3, 3, 1, 1, 1);
+        }));
+    }
+
+    // Overlapping and skipped pixels, and padding on every side: every path
+    // of the gather in the backward kernel.
+    SECTION("3 x 2 kernel, padding 2, stride 2, dilation 2") {
+        check_output_and_grad(one_input_run({2, 3, 9, 11}, [](const std::shared_ptr<Tensor> &input) {
+            return std::make_shared<im2ColOp>(std::vector<std::shared_ptr<Tensor>>{input}, 3, 2, 2, 2, 2);
+        }));
+    }
+}
+
+TEST_CASE("Col2ImOp, Weight2ColOp and FlattenConvolutionOutputOp on CUDA match the CPU", "[cuda][operation][conv]") {
+    REQUIRE_CUDA();
+
+    SECTION("Col2ImOp") {
+        check_output_and_grad(one_input_run({2, 4, 6}, [](const std::shared_ptr<Tensor> &input) {
+            return std::make_shared<col2ImOp>(std::vector<std::shared_ptr<Tensor>>{input}, 2, 3);
+        }));
+    }
+
+    SECTION("Weight2ColOp") {
+        check_output_and_grad(one_input_run({4, 3, 3, 3}, [](const std::shared_ptr<Tensor> &input) {
+            return std::make_shared<Weight2ColOp>(std::vector<std::shared_ptr<Tensor>>{input});
+        }));
+    }
+
+    SECTION("FlattenConvolutionOutputOp") {
+        check_output_and_grad(
+            one_input_run({2, 3, 4, 5}, [](const std::shared_ptr<Tensor> &input) { return std::make_shared<FlattenConvolutionOutputOp>(input); }));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// A whole training step on CUDA
+// ---------------------------------------------------------------------------
+
+// relu(x @ W + b) -> Loss::cross_entropy (softmax, crossentropy, mean) ->
+// backward from the loss: every op of the chain runs on the GPU, and the
+// gradients of W and b must match the CPU ones.
+TEST_CASE("A small network trains on CUDA like on the CPU", "[cuda][end-to-end]") {
+    REQUIRE_CUDA();
+
+    auto run = [](Device device) {
+        auto x = make_tensor({8, 20}, device, 1.0f, false);
+        auto weights = make_tensor({20, 10}, device, 2.0f);
+        auto bias = make_tensor({1, 10}, device, 3.0f);
+        auto target = make_probabilities({8, 10}, device, 4.0f, false);
+
+        auto z = std::make_shared<MatMulOp>(std::vector<std::shared_ptr<Tensor>>{x, weights})->forward();
+        auto zb = std::make_shared<MatAddOp>(std::vector<std::shared_ptr<Tensor>>{z, bias})->forward();
+        auto activation = std::make_shared<ReluOp>(std::vector<std::shared_ptr<Tensor>>{zb})->forward();
+
+        auto loss = Loss::cross_entropy(activation, target);
+        loss->backward();
+        return std::make_tuple(loss, weights->get_grad(), bias->get_grad());
+    };
+
+    auto [cpu_loss, cpu_grad_w, cpu_grad_b] = run(Device::CPU);
+    auto [gpu_loss, gpu_grad_w, gpu_grad_b] = run(Device::CUDA);
+
+    REQUIRE(gpu_loss->device() == Device::CUDA);
+    REQUIRE(gpu_grad_w->device() == Device::CUDA);
+    REQUIRE(gpu_grad_b->device() == Device::CUDA);
+
+    require_close(to_host(cpu_loss), to_host(gpu_loss), 1e-4, 1e-6);
+    require_close(to_host(cpu_grad_w), to_host(gpu_grad_w), 1e-4, 1e-5);
+    require_close(to_host(cpu_grad_b), to_host(gpu_grad_b), 1e-4, 1e-5);
+}
+
+// ---------------------------------------------------------------------------
+// Optimizers on CUDA
+// ---------------------------------------------------------------------------
+
+// Three steps of the optimizer made by `make_optimizer` on a parameter with a
+// fixed gradient: the parameter must end with the same values on both devices.
+template <typename MakeOptimizer> static void check_optimizer_matches_cpu(MakeOptimizer make_optimizer) {
+    auto run = [&](Device device) {
+        auto param = make_tensor({37, 29}, device, 1.0f);
+        param->set_grad(make_tensor({37, 29}, device, 2.0f, false));
+        auto optimizer = make_optimizer(std::vector<std::shared_ptr<Tensor>>{param});
+        for (int step = 0; step < 3; ++step) {
+            optimizer.step();
+        }
+        return param;
+    };
+
+    auto cpu_param = run(Device::CPU);
+    auto gpu_param = run(Device::CUDA);
+
+    REQUIRE(gpu_param->device() == Device::CUDA);
+    require_close(to_host(cpu_param), to_host(gpu_param), 1e-5, 1e-6);
+}
+
+TEST_CASE("Optimizers on CUDA match the CPU", "[cuda][optimizer]") {
+    REQUIRE_CUDA();
+
+    SECTION("SGD") {
+        check_optimizer_matches_cpu([](std::vector<std::shared_ptr<Tensor>> params) { return SGD(0.1f, std::move(params)); });
+    }
+
+    SECTION("Adam") {
+        check_optimizer_matches_cpu([](std::vector<std::shared_ptr<Tensor>> params) { return Adam(0.01f, std::move(params)); });
+    }
+}
+
+TEST_CASE("Module::to moves every parameter to the GPU", "[cuda][module]") {
+    REQUIRE_CUDA();
+
+    Linear layer(6, 4);
+    layer.to(Device::CUDA);
+    for (const auto &param : layer.parameters()) {
+        REQUIRE(param->device() == Device::CUDA);
+    }
+
+    // The layer now runs on the GPU: an input on CUDA gives an output on CUDA.
+    auto input = make_tensor({3, 6}, Device::CUDA, 1.0f, false);
+    REQUIRE(layer.forward(input)->device() == Device::CUDA);
 }

@@ -1,5 +1,6 @@
 #include "ops/im2col.hpp"
 #include "cpu/im2col.hpp"
+#include "cuda/im2col.hpp"
 #include <stdexcept>
 
 im2ColOp::im2ColOp(std::vector<std::shared_ptr<Tensor>> inputs, size_t kernel_height, size_t kernel_width, size_t padding, size_t kernel_stride,
@@ -79,14 +80,34 @@ std::shared_ptr<Tensor> im2ColOp::process(bool is_backward, const std::shared_pt
     // in backward. They differ when the input is a non-contiguous view, since
     // the gradient is always allocated with its own contiguous layout.
     if (is_backward) {
-        if (input->get_grad() == nullptr) {
-            input->set_grad(std::make_shared<Tensor>(input_shape));
+        if (grad->device() != input->device()) {
+            throw std::invalid_argument("Gradient and input tensors are on different devices");
         }
-        cpu_im2col_backward(grad->data(), input->get_grad()->data(), input->get_grad()->strides(), geometry);
+        if (input->get_grad() == nullptr) {
+            input->set_grad(std::make_shared<Tensor>(input_shape, true, input->device()));
+        }
+
+        if (input->device() == Device::CUDA) {
+            // The CUDA kernels index the buffers as contiguous [B, C, H, W] /
+            // [B, C*KH*KW, OH*OW]: no strides.
+            if (!grad->is_contiguous() || !input->get_grad()->is_contiguous()) {
+                throw std::runtime_error("Im2ColOp: non-contiguous gradients are not supported on CUDA yet");
+            }
+            cuda_im2col_backward(grad->data(), input->get_grad()->data(), geometry);
+        } else {
+            cpu_im2col_backward(grad->data(), input->get_grad()->data(), input->get_grad()->strides(), geometry);
+        }
         return nullptr;
     }
 
-    auto output = std::make_shared<Tensor>(std::vector<size_t>{batch_size, values_per_patch, patches_number});
-    cpu_im2col(input->data(), input->strides(), output->data(), geometry);
+    auto output = std::make_shared<Tensor>(std::vector<size_t>{batch_size, values_per_patch, patches_number}, true, input->device());
+    if (input->device() == Device::CUDA) {
+        if (!input->is_contiguous()) {
+            throw std::runtime_error("Im2ColOp: non-contiguous inputs are not supported on CUDA yet");
+        }
+        cuda_im2col(input->data(), output->data(), geometry);
+    } else {
+        cpu_im2col(input->data(), input->strides(), output->data(), geometry);
+    }
     return output;
 }
