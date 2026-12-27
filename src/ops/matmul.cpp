@@ -1,5 +1,6 @@
 #include "ops/matmul.hpp"
 #include "cpu/matmul.hpp"
+#include "cuda/matmul.hpp"
 #include <algorithm>
 #include <stdexcept>
 #include <vector>
@@ -18,6 +19,10 @@ std::shared_ptr<Tensor> MatMulOp::forward() {
         throw std::invalid_argument("Input tensors must not be null");
     }
 
+    if (tensorA->device() != tensorB->device()) {
+        throw std::invalid_argument("Input tensors are on different devices");
+    }
+
     std::vector<size_t> shapeA = tensorA->shape();
     std::vector<size_t> shapeB = tensorB->shape();
 
@@ -27,7 +32,43 @@ std::shared_ptr<Tensor> MatMulOp::forward() {
     // silently accept them).
     const bool contiguous = tensorA->is_contiguous() && tensorB->is_contiguous();
     const bool contiguous_2d = contiguous && shapeA.size() == 2 && shapeB.size() == 2 && shapeA[1] == shapeB[0] && shapeA[0] != 0 && shapeB[1] != 0;
-    const bool contiguous_batched = contiguous && shapeA.size() == 2 && shapeB.size() == 3 && shapeA[1] == shapeB[1] && shapeA[0] != 0 && shapeB[2] != 0;
+    const bool contiguous_batched =
+        contiguous && shapeA.size() == 2 && shapeB.size() == 3 && shapeA[1] == shapeB[1] && shapeA[0] != 0 && shapeB[2] != 0;
+
+    if (tensorA->device() == Device::CUDA) {
+        // On the GPU only the two contiguous cases used by Linear and Conv2D
+        // are implemented; the general broadcast path is CPU only for now.
+        if (contiguous_2d) {
+            // [M, K] @ [K, N]: a batch of one, so the batch strides are not used.
+            Tensor output(std::vector<size_t>{shapeA[0], shapeB[1]}, true, Device::CUDA);
+            cuda_matmul(tensorA->data(), tensorB->data(), output.data(), 0, 0, shapeA[1], shapeB[1], shapeA[0], 1);
+
+            if (tensorA->requires_grad() || tensorB->requires_grad()) {
+                output.set_requires_grad(true);
+                output.set_operation(shared_from_this());
+            }
+            return std::make_shared<Tensor>(std::move(output));
+        }
+
+        if (contiguous_batched) {
+            // Conv2D: [M, K] @ [batch, K, N]. A is shared by the whole batch
+            // (batch stride 0), every matrix of B has K * N floats.
+            const size_t batch_size = shapeB[0];
+            const size_t rows = shapeA[0];
+            const size_t inner = shapeA[1];
+            const size_t columns = shapeB[2];
+            Tensor output(std::vector<size_t>{batch_size, rows, columns}, true, Device::CUDA);
+            cuda_matmul(tensorA->data(), tensorB->data(), output.data(), 0, inner * columns, inner, columns, rows, batch_size);
+
+            if (tensorA->requires_grad() || tensorB->requires_grad()) {
+                output.set_requires_grad(true);
+                output.set_operation(shared_from_this());
+            }
+            return std::make_shared<Tensor>(std::move(output));
+        }
+
+        throw std::runtime_error("MatMulOp: only contiguous [M, K] @ [K, N] and [M, K] @ [batch, K, N] are supported on CUDA yet");
+    }
 
     if (contiguous_batched) {
         const size_t batch_size = shapeB[0];
@@ -133,13 +174,19 @@ void MatMulOp::backward(std::shared_ptr<Tensor> grad) const {
         throw std::invalid_argument("Input tensors must not be null");
     }
 
+    if (grad->device() != tensorA->device() || tensorA->device() != tensorB->device()) {
+        throw std::invalid_argument("Gradient and input tensors are on different devices");
+    }
+
+    // The gradients are created on the device of their tensor, so that on
+    // CUDA the kernels accumulate into GPU buffers.
     std::vector<size_t> shapeA = tensorA->shape();
     if (tensorA->get_grad() == nullptr) {
-        tensorA->set_grad(std::make_shared<Tensor>(shapeA));
+        tensorA->set_grad(std::make_shared<Tensor>(shapeA, true, tensorA->device()));
     }
     std::vector<size_t> shapeB = tensorB->shape();
     if (tensorB->get_grad() == nullptr) {
-        tensorB->set_grad(std::make_shared<Tensor>(shapeB));
+        tensorB->set_grad(std::make_shared<Tensor>(shapeB, true, tensorB->device()));
     }
 
     const auto &shapeGrad = grad->shape();
@@ -152,9 +199,30 @@ void MatMulOp::backward(std::shared_ptr<Tensor> grad) const {
     const bool contiguous_2d = contiguous && shapeA.size() == 2 && shapeB.size() == 2 && shapeGrad.size() == 2 && shapeA[1] == shapeB[0] &&
                                shapeGrad[0] == shapeA[0] && shapeGrad[1] == shapeB[1] && shapeGrad[0] != 0 && shapeGrad[1] != 0;
 
+    if (tensorA->device() == Device::CUDA) {
+        // Same two cases as the CUDA branch of forward(). cuda_matmul_backward
+        // launches the kernel twice (grad_A, then grad_B); for Conv2D the
+        // shared A gets the sum of the gradients of the whole batch.
+        if (contiguous_2d) {
+            cuda_matmul_backward(tensorA->data(), tensorB->data(), tensorA->get_grad()->data(), tensorB->get_grad()->data(), grad->data(), 0, 0,
+                                 shapeA[1], shapeB[1], shapeA[0], 1);
+            return;
+        }
+
+        if (contiguous_batched) {
+            const size_t inner = shapeA[1];
+            const size_t columns = shapeB[2];
+            cuda_matmul_backward(tensorA->data(), tensorB->data(), tensorA->get_grad()->data(), tensorB->get_grad()->data(), grad->data(), 0,
+                                 inner * columns, inner, columns, shapeA[0], shapeB[0]);
+            return;
+        }
+
+        throw std::runtime_error("MatMulOp: only contiguous [M, K] @ [K, N] and [M, K] @ [batch, K, N] are supported on CUDA yet");
+    }
+
     if (contiguous_batched) {
-        cpu_matmul_batched_backward(tensorA->data(), tensorB->data(), grad->data(), tensorA->get_grad()->data(), tensorB->get_grad()->data(), shapeB[0],
-                                    shapeA[0], shapeB[2], shapeA[1]);
+        cpu_matmul_batched_backward(tensorA->data(), tensorB->data(), grad->data(), tensorA->get_grad()->data(), tensorB->get_grad()->data(),
+                                    shapeB[0], shapeA[0], shapeB[2], shapeA[1]);
         return;
     }
 

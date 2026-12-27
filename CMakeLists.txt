@@ -95,7 +95,9 @@ target_include_directories(cpu_kernels_lib PUBLIC include)
 target_link_libraries(cpu_kernels_lib PUBLIC nn_arch_flags)
 
 add_library(cuda_kernels_lib
-            src/cuda/matadd.cu)
+            src/cuda/matadd.cu
+            src/cuda/matmul.cu
+            src/cuda/relu.cu)
 target_include_directories(cuda_kernels_lib PUBLIC include)
 # cuda_sm_count() comes from tensor_lib (src/cuda/memory.cu).
 target_link_libraries(cuda_kernels_lib PUBLIC tensor_lib)
