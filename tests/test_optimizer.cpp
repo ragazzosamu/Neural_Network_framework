@@ -20,7 +20,7 @@ std::shared_ptr<Tensor> make_tensor(const std::vector<size_t> &shape, const std:
     auto tensor = std::make_shared<Tensor>(shape);
     REQUIRE(tensor->size() == values.size());
     for (size_t i = 0; i < values.size(); ++i) {
-        tensor->set_data(i, values[i]);
+        tensor->data()[i] = values[i];
     }
     return tensor;
 }
@@ -53,11 +53,11 @@ class TwoLayerGraph : public Module {
 
         const std::vector<float> weights1_values{1.0f, 2.0f, 3.0f, 4.0f};
         for (size_t i = 0; i < weights1->size(); ++i) {
-            weights1->set_data(i, weights1_values[i]);
+            weights1->data()[i] = weights1_values[i];
         }
         const std::vector<float> weights2_values{5.0f, 6.0f};
         for (size_t i = 0; i < weights2->size(); ++i) {
-            weights2->set_data(i, weights2_values[i]);
+            weights2->data()[i] = weights2_values[i];
         }
     }
 
@@ -125,7 +125,24 @@ TEST_CASE("Adam performs its first normalized update", "[optimizer][adam]") {
     Adam optimizer(0.1f, {parameter});
     REQUIRE_NOTHROW(optimizer.step());
 
-    require_values(parameter, {0.68377f, 2.31623f});
+    // With bias correction, m_hat = g and v_hat = g^2 at the first step, so
+    // every parameter moves by exactly learning_rate against its gradient's sign.
+    require_values(parameter, {0.9f, 2.1f});
+}
+
+TEST_CASE("Adam bias correction keeps the step equal to the learning rate for a constant gradient", "[optimizer][adam]") {
+    auto parameter = make_tensor({2}, {1.0f, 2.0f});
+    Adam optimizer(0.1f, {parameter});
+
+    // For a constant gradient the corrected estimates stay m_hat = g and
+    // v_hat = g^2 at every step, so each step moves the parameter by lr.
+    // Without the correction the second step would be about 4.3 * lr.
+    for (int step = 0; step < 2; ++step) {
+        parameter->set_grad(make_tensor({2}, {2.0f, -4.0f}));
+        REQUIRE_NOTHROW(optimizer.step());
+    }
+
+    require_values(parameter, {0.8f, 2.2f});
 }
 
 TEST_CASE("zero_grad clears every optimized parameter gradient", "[optimizer]") {

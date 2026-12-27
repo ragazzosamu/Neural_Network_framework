@@ -1,6 +1,6 @@
 #include "ops/softmax.hpp"
-#include <algorithm>
-#include <cmath>
+#include "cpu/softmax.hpp"
+#include "cuda/softmax.hpp"
 #include <stdexcept>
 
 // Computes softmax(x) along the last dimension, applied independently to
@@ -19,7 +19,7 @@ std::shared_ptr<Tensor> SoftmaxOp::forward() {
         throw std::invalid_argument("Input tensor must not be null");
     }
 
-    auto data = input->data();
+    const float *data = input->data();
     std::vector<size_t> shape = input->shape();
 
     // shape.back() below requires at least one dimension.
@@ -27,7 +27,7 @@ std::shared_ptr<Tensor> SoftmaxOp::forward() {
         throw std::invalid_argument("Input tensor must have at least 1 dimension");
     }
 
-    Tensor output(shape);
+    size_t total_size = input->size();
 
     // Softmax is applied to each row independently: in the common case the
     // input is a single row (a vector), but for a transformer it's typically
@@ -40,36 +40,51 @@ std::shared_ptr<Tensor> SoftmaxOp::forward() {
         throw std::invalid_argument("The last dimension must be non-zero");
     }
 
-    size_t operation_number = input->size() / row_length;
+    size_t operation_number = total_size / row_length;
 
-    for (size_t i = 0; i < operation_number; ++i) {
-        size_t offset = i * row_length;
-
-        // Subtracting the row's max before exponentiating avoids overflow in
-        // std::exp without changing the result (softmax is shift-invariant).
-        float max_value = *std::max_element(&data[offset], &data[offset + row_length]);
-        float sum = 0.0f;
-
-        // Compute exp(x - max_value) for the row and accumulate the sum
-        // needed to normalize it right after.
-        for (size_t j = 0; j < row_length; ++j) {
-            output.set_data(offset + j, std::exp(data[offset + j] - max_value));
-            sum += output.data()[offset + j];
+    if (input->device() == Device::CUDA) {
+        // The kernel walks the rows with flat indices: only valid for a contiguous input.
+        if (!input->is_contiguous()) {
+            throw std::runtime_error("SoftmaxOp: non-contiguous inputs are not supported on CUDA yet");
         }
 
-        for (size_t j = 0; j < row_length; ++j) {
-            output.set_data(offset + j, output.data()[offset + j] / sum);
+        Tensor output(shape, false, Device::CUDA);
+        cuda_softmax(data, output.data(), operation_number, row_length);
+
+        // Same caching as on the CPU (see below): copying a Tensor shares its
+        // buffer, so saved_output points to the same GPU memory. The copy is
+        // taken before the operation is attached, so it holds no reference to
+        // this op (no cycle).
+        saved_output = std::make_shared<Tensor>(output);
+
+        if (input->requires_grad()) {
+            output.set_requires_grad(true);
+            output.set_operation(shared_from_this());
         }
+        return std::make_shared<Tensor>(std::move(output));
     }
+
+    // The output buffer is created here so that it can be shared, without
+    // copying, with saved_output below (see the end of this function).
+    std::shared_ptr<float[]> output_buffer(new float[total_size]);
+    Tensor output(shape, output_buffer);
+    float *output_data = output.data();
+
+    cpu_softmax(data, output_data, operation_number, row_length);
 
     if (input->requires_grad()) {
         output.set_requires_grad(true);
         output.set_operation(shared_from_this());
     }
 
-    // The output is needed again, unchanged, during backward() (see the
-    // derivative formula there), so it's cached here.
-    saved_output = std::make_shared<Tensor>(output.clone());
+    // The output is needed again during backward() (see the derivative
+    // formula there), so it's cached here. saved_output shares the same buffer
+    // as the returned tensor instead of copying it. It is a separate Tensor
+    // with no operation attached: storing the returned tensor itself would
+    // create a reference cycle (op -> saved_output -> op) and leak both.
+    // Note: modifying the returned tensor in place before backward() would
+    // therefore also change the values used by backward().
+    saved_output = std::make_shared<Tensor>(shape, output_buffer, false);
 
     return std::make_shared<Tensor>(std::move(output));
 }
@@ -100,8 +115,11 @@ void SoftmaxOp::backward(std::shared_ptr<Tensor> grad) const {
         throw std::invalid_argument("backward() called before forward(): no saved output available");
     }
 
+    if (grad->device() != input->device()) {
+        throw std::invalid_argument("Gradient and input tensors are on different devices");
+    }
     if (input->get_grad() == nullptr) {
-        input->set_grad(std::make_shared<Tensor>(input->shape()));
+        input->set_grad(std::make_shared<Tensor>(input->shape(), true, input->device()));
     }
 
     std::vector<size_t> shape = input->shape();
@@ -119,19 +137,12 @@ void SoftmaxOp::backward(std::shared_ptr<Tensor> grad) const {
 
     size_t operation_number = input->size() / row_length;
 
-    auto grad_input = input->get_grad();
-    for (size_t i = 0; i < operation_number; ++i) {
-        size_t offset = i * row_length;
-
-        // dot_product = sum_k(g_k * y_k) for this row.
-        float dot_product = 0.0f;
-        for (size_t j = 0; j < row_length; ++j) {
-            dot_product += grad->data()[offset + j] * saved_output->data()[offset + j];
+    if (input->device() == Device::CUDA) {
+        if (!grad->is_contiguous() || !input->get_grad()->is_contiguous()) {
+            throw std::runtime_error("SoftmaxOp: non-contiguous gradients are not supported on CUDA yet");
         }
-
-        for (size_t j = 0; j < row_length; ++j) {
-            float dx_j = saved_output->data()[offset + j] * (grad->data()[offset + j] - dot_product);
-            grad_input->add_to_data(offset + j, dx_j);
-        }
+        cuda_softmax_backward(saved_output->data(), grad->data(), input->get_grad()->data(), operation_number, row_length);
+    } else {
+        cpu_softmax_backward(saved_output->data(), grad->data(), input->get_grad()->data(), operation_number, row_length);
     }
 }

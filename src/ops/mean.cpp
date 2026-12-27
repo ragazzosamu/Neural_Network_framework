@@ -1,5 +1,7 @@
 
 #include "ops/mean.hpp"
+#include "cpu/mean.hpp"
+#include "cuda/mean.hpp"
 #include <stdexcept>
 
 std::shared_ptr<Tensor> MeanOp::forward() {
@@ -16,7 +18,6 @@ std::shared_ptr<Tensor> MeanOp::forward() {
         throw std::invalid_argument("Input tensors must not be null");
     }
 
-    auto const &input_data = input_tensor->data();
     size_t input_size = input_tensor->size();
 
     // Avoid dividing by zero on an empty tensor.
@@ -24,13 +25,17 @@ std::shared_ptr<Tensor> MeanOp::forward() {
         throw std::invalid_argument("Input tensor must not be empty");
     }
 
-    float sum = 0.0f;
-    for (size_t i = 0; i < input_size; ++i) {
-        sum += input_data[i];
+    // The result stays on the input's device: on CUDA it is never copied back.
+    auto output = std::make_shared<Tensor>(std::vector<size_t>{1}, true, input_tensor->device());
+    if (input_tensor->device() == Device::CUDA) {
+        // The kernel walks the buffer with a flat index: only valid for a contiguous input.
+        if (!input_tensor->is_contiguous()) {
+            throw std::runtime_error("MeanOp: non-contiguous inputs are not supported on CUDA yet");
+        }
+        cuda_mean(input_tensor->data(), output->data(), input_size);
+    } else {
+        cpu_mean(input_tensor->data(), output->data(), input_size);
     }
-
-    auto output = std::make_shared<Tensor>(std::vector<size_t>{1});
-    output->set_data(0, sum / static_cast<float>(input_size));
 
     if (input_tensor->requires_grad()) {
         output->set_requires_grad(true);
@@ -54,15 +59,19 @@ void MeanOp::backward(std::shared_ptr<Tensor> grad) const {
     auto &input_tensor = o_inputs[0];
     size_t input_size = input_tensor->size();
 
+    if (grad->device() != input_tensor->device()) {
+        throw std::invalid_argument("Gradient and input tensors are on different devices");
+    }
     if (input_tensor->get_grad() == nullptr) {
-        input_tensor->set_grad(std::make_shared<Tensor>(input_tensor->shape()));
+        input_tensor->set_grad(std::make_shared<Tensor>(input_tensor->shape(), true, input_tensor->device()));
     }
 
-    auto input_grad = input_tensor->get_grad();
-    auto const &grad_data = grad->data();
-    float grad_value = grad_data[0] / static_cast<float>(input_size);
-
-    for (size_t i = 0; i < input_size; ++i) {
-        input_grad->add_to_data(i, grad_value);
+    if (input_tensor->device() == Device::CUDA) {
+        if (!input_tensor->get_grad()->is_contiguous()) {
+            throw std::runtime_error("MeanOp: non-contiguous gradients are not supported on CUDA yet");
+        }
+        cuda_mean_backward(grad->data(), input_tensor->get_grad()->data(), input_size);
+    } else {
+        cpu_mean_backward(grad->data(), input_tensor->get_grad()->data(), input_size);
     }
 };

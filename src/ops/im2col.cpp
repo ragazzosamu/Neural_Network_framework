@@ -1,5 +1,6 @@
 #include "ops/im2col.hpp"
-#include <cstdint>
+#include "cpu/im2col.hpp"
+#include "cuda/im2col.hpp"
 #include <stdexcept>
 
 im2ColOp::im2ColOp(std::vector<std::shared_ptr<Tensor>> inputs, size_t kernel_height, size_t kernel_width, size_t padding, size_t kernel_stride,
@@ -40,7 +41,6 @@ std::shared_ptr<Tensor> im2ColOp::process(bool is_backward, const std::shared_pt
         throw std::invalid_argument("Im2ColOp expects an input with shape [B, C, H, W]");
     }
 
-    const auto &input_strides = input->strides();
     const size_t batch_size = input_shape[0];
     const size_t channels = input_shape[1];
     const size_t input_height = input_shape[2];
@@ -63,71 +63,51 @@ std::shared_ptr<Tensor> im2ColOp::process(bool is_backward, const std::shared_pt
         throw std::invalid_argument("Gradient shape does not match Im2Col output");
     }
 
-    std::shared_ptr<Tensor> output;
-    std::shared_ptr<Tensor> input_grad;
-    const auto input_data = input->data();
-    const auto grad_data = is_backward ? grad->data() : nullptr;
+    const Im2ColGeometry geometry{.batch_size = batch_size,
+                                  .channels = channels,
+                                  .input_height = input_height,
+                                  .input_width = input_width,
+                                  .kernel_height = kernel_height,
+                                  .kernel_width = kernel_width,
+                                  .padding = padding,
+                                  .stride = kernel_stride,
+                                  .dilation = dilatation,
+                                  .output_height = output_height,
+                                  .output_width = output_width};
 
+    // The image-side index is computed with the strides of the tensor that is
+    // actually accessed: the input (read) in forward, its gradient (written)
+    // in backward. They differ when the input is a non-contiguous view, since
+    // the gradient is always allocated with its own contiguous layout.
     if (is_backward) {
+        if (grad->device() != input->device()) {
+            throw std::invalid_argument("Gradient and input tensors are on different devices");
+        }
         if (input->get_grad() == nullptr) {
-            input->set_grad(std::make_shared<Tensor>(input_shape));
+            input->set_grad(std::make_shared<Tensor>(input_shape, true, input->device()));
         }
-        input_grad = input->get_grad();
-    } else {
-        output = std::make_shared<Tensor>(std::vector<size_t>{batch_size, values_per_patch, patches_number});
-    }
 
-    for (size_t batch = 0; batch < batch_size; ++batch) {
-        const size_t batch_offset = batch * input_strides[0];
-
-        // The same loop is used in both directions. Its order is:
-        // channel -> kernel_y -> kernel_x -> output_y -> output_x.
-        // It fixes one relative kernel value, visits every patch, and completes
-        // one row of [kernel_value, patch] at a time.
-        //
-        // The alternative order
-        // output_y -> output_x -> channel -> kernel_y -> kernel_x
-        // copies one complete patch at a time. It produces the same matrix, but
-        // this order makes patch_index consecutive within one matrix row.
-        for (size_t channel = 0; channel < channels; ++channel) {
-            const size_t channel_offset = batch_offset + channel * input_strides[1];
-
-            for (size_t kernel_y = 0; kernel_y < kernel_height; ++kernel_y) {
-                for (size_t kernel_x = 0; kernel_x < kernel_width; ++kernel_x) {
-                    const size_t row_index = (channel * kernel_height + kernel_y) * kernel_width + kernel_x;
-
-                    for (size_t output_y = 0; output_y < output_height; ++output_y) {
-                        const std::int64_t input_y = static_cast<std::int64_t>(output_y * kernel_stride) - static_cast<std::int64_t>(padding) +
-                                                     static_cast<std::int64_t>(kernel_y * dilatation);
-
-                        for (size_t output_x = 0; output_x < output_width; ++output_x) {
-                            const std::int64_t input_x = static_cast<std::int64_t>(output_x * kernel_stride) - static_cast<std::int64_t>(padding) +
-                                                         static_cast<std::int64_t>(kernel_x * dilatation);
-                            const size_t patch_index = output_y * output_width + output_x;
-                            const size_t matrix_index = batch * values_per_patch * patches_number + row_index * patches_number + patch_index;
-
-                            const bool is_padding = input_y < 0 || input_y >= static_cast<std::int64_t>(input_height) || input_x < 0 ||
-                                                    input_x >= static_cast<std::int64_t>(input_width);
-
-                            if (is_backward) {
-                                if (!is_padding) {
-                                    const size_t input_index = channel_offset + static_cast<size_t>(input_y) * input_strides[2] +
-                                                               static_cast<size_t>(input_x) * input_strides[3];
-                                    input_grad->add_to_data(input_index, grad_data[matrix_index]);
-                                }
-                            } else if (is_padding) {
-                                output->set_data(matrix_index, 0.0f);
-                            } else {
-                                const size_t input_index = channel_offset + static_cast<size_t>(input_y) * input_strides[2] +
-                                                           static_cast<size_t>(input_x) * input_strides[3];
-                                output->set_data(matrix_index, input_data[input_index]);
-                            }
-                        }
-                    }
-                }
+        if (input->device() == Device::CUDA) {
+            // The CUDA kernels index the buffers as contiguous [B, C, H, W] /
+            // [B, C*KH*KW, OH*OW]: no strides.
+            if (!grad->is_contiguous() || !input->get_grad()->is_contiguous()) {
+                throw std::runtime_error("Im2ColOp: non-contiguous gradients are not supported on CUDA yet");
             }
+            cuda_im2col_backward(grad->data(), input->get_grad()->data(), geometry);
+        } else {
+            cpu_im2col_backward(grad->data(), input->get_grad()->data(), input->get_grad()->strides(), geometry);
         }
+        return nullptr;
     }
 
+    auto output = std::make_shared<Tensor>(std::vector<size_t>{batch_size, values_per_patch, patches_number}, true, input->device());
+    if (input->device() == Device::CUDA) {
+        if (!input->is_contiguous()) {
+            throw std::runtime_error("Im2ColOp: non-contiguous inputs are not supported on CUDA yet");
+        }
+        cuda_im2col(input->data(), output->data(), geometry);
+    } else {
+        cpu_im2col(input->data(), input->strides(), output->data(), geometry);
+    }
     return output;
 }

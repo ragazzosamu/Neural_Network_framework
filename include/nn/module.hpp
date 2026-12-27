@@ -70,6 +70,20 @@ class Module {
      *         (@ref params) followed by the parameters of each sub-module,
      *         in registration order.
      */
+    /**
+     * @brief Moves every parameter of this module and of its sub-modules (and
+     *        their gradients) to @p device, in place: the optimizers that hold
+     *        them keep working on the moved tensors.
+     *
+     * Create the optimizer after calling to(), or before the first step():
+     * Adam allocates its moments on the parameters' device at the first step.
+     */
+    void to(Device device) {
+        for (const auto &param : parameters()) {
+            param->to(device);
+        }
+    }
+
     virtual std::vector<std::shared_ptr<Tensor>> parameters() const {
 
         std::vector<std::shared_ptr<Tensor>> all_params = params;
@@ -154,16 +168,24 @@ class Module {
             auto &W = params[0];
             auto shape = W->shape();
 
-            // in the weight matrix the number of inputs is the column_size because we compute x * W
-            size_t fan_in = shape[shape.size() - 2];
+            size_t fan_in = 1;
+            if (shape.size() == 2) {
+                // Linear weights are stored as [input_features, output_features].
+                fan_in = shape[0];
+            } else if (shape.size() >= 3) {
+                // Convolutional weights are stored as [C_out, C_in, K_H, K_W].
+                for (size_t dimension = 1; dimension < shape.size(); ++dimension) {
+                    fan_in *= shape[dimension];
+                }
+            }
             float std_dev = std::sqrt(2.0f / static_cast<float>(fan_in));
 
             std::normal_distribution<float> dis(0.0f, std_dev);
             auto &gen = rng::engine();
 
+            float *W_data = W->data();
             for (size_t i = 0; i < W->size(); ++i) {
-
-                W->set_data(i, dis(gen));
+                W_data[i] = dis(gen);
             }
         }
     }

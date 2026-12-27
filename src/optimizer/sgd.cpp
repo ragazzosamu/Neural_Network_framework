@@ -1,4 +1,6 @@
 #include "optimizer/sgd.hpp"
+#include "cpu/sgd.hpp"
+#include "cuda/optimizer.hpp"
 
 void SGD::step() {
 
@@ -8,12 +10,15 @@ void SGD::step() {
             throw std::runtime_error("SGD optimizer: gradient is null for a parameter");
         }
 
-        auto const &param_data = param->data();
-        auto const &grad_data = grad->data();
-
-        for (size_t i = 0; i < param->size(); ++i) {
-            float new_value = param_data[i] - learning_rate * grad_data[i];
-            param->set_data(i, new_value);
+        if (param->device() == Device::CUDA) {
+            // The kernel walks the buffers with a flat index: parameters and
+            // their gradients are always allocated contiguous.
+            if (grad->device() != Device::CUDA) {
+                throw std::runtime_error("SGD optimizer: parameter and gradient are on different devices");
+            }
+            cuda_sgd_step(grad->data(), param->data(), param->size(), learning_rate);
+        } else {
+            cpu_sgd_step(grad->data(), param->data(), param->size(), learning_rate);
         }
     }
 }

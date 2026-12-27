@@ -1,4 +1,6 @@
 #include "ops/weight2col.hpp"
+#include "cpu/elementwise.hpp"
+#include "cuda/elementwise.hpp"
 #include <stdexcept>
 
 std::shared_ptr<Tensor> Weight2ColOp::forward() {
@@ -17,8 +19,7 @@ std::shared_ptr<Tensor> Weight2ColOp::forward() {
     }
 
     const size_t values_per_filter = weight_shape[1] * weight_shape[2] * weight_shape[3];
-    Tensor output({weight_shape[0], values_per_filter});
-    const auto weight_data = weight->data();
+    Tensor output({weight_shape[0], values_per_filter}, true, weight->device());
 
     // Weight2Col is simpler than Im2Col: no image positions are visited.
     // There is no output_y/output_x, padding, stride or dilation here because
@@ -27,8 +28,14 @@ std::shared_ptr<Tensor> Weight2ColOp::forward() {
     // Each output row is one complete filter. Flattening preserves the order
     // used by Im2ColOp for its rows: channel, kernel_y, then kernel_x.
     // This matching order is required for [C_out, K] @ [K, N].
-    for (size_t i = 0; i < weight->size(); ++i) {
-        output.set_data(i, weight_data[i]);
+    if (weight->device() == Device::CUDA) {
+        // The copy walks the buffer with a flat index: only valid for contiguous weights.
+        if (!weight->is_contiguous()) {
+            throw std::runtime_error("Weight2ColOp: non-contiguous weights are not supported on CUDA yet");
+        }
+        cuda_copy(weight->data(), output.data(), weight->size());
+    } else {
+        cpu_copy(weight->data(), output.data(), weight->size());
     }
 
     if (weight->requires_grad()) {
@@ -61,17 +68,22 @@ void Weight2ColOp::backward(std::shared_ptr<Tensor> grad) const {
         throw std::invalid_argument("Gradient shape does not match Weight2Col output");
     }
 
-    if (weight->get_grad() == nullptr) {
-        weight->set_grad(std::make_shared<Tensor>(weight_shape));
+    if (grad->device() != weight->device()) {
+        throw std::invalid_argument("Gradient and weight tensors are on different devices");
     }
-
-    const auto weight_grad = weight->get_grad();
-    const auto grad_data = grad->data();
+    if (weight->get_grad() == nullptr) {
+        weight->set_grad(std::make_shared<Tensor>(weight_shape, true, weight->device()));
+    }
 
     // Weight2Col does not move values: it only changes the logical shape.
     // Therefore the inverse operation keeps the same linear index and adds
     // the gradient back to the original [C_out, C_in, K_H, K_W] tensor.
-    for (size_t index = 0; index < weight->size(); ++index) {
-        weight_grad->add_to_data(index, grad_data[index]);
+    if (weight->device() == Device::CUDA) {
+        if (!grad->is_contiguous() || !weight->get_grad()->is_contiguous()) {
+            throw std::runtime_error("Weight2ColOp: non-contiguous gradients are not supported on CUDA yet");
+        }
+        cuda_accumulate(grad->data(), weight->get_grad()->data(), weight->size());
+    } else {
+        cpu_accumulate(grad->data(), weight->get_grad()->data(), weight->size());
     }
 }

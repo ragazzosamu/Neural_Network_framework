@@ -5,29 +5,32 @@ on:
         branches: ["main", "master"]
     pull_request:
         branches: ["main","master"]
-    
+
 jobs:
     test:
-        name: Test setup 
+        name: Test setup
         runs-on: ${{matrix.os}}
 
         strategy:
             fail-fast: false
             matrix:
                 os: ["ubuntu-latest","windows-latest"]
-        
-        steps:
-        
-        - name: Checkout repo
-          uses: actions/checkout@v4
-        
-        - name: Configure CMake
-          run: cmake -B build -DCMAKE_BUILD_TYPE=Release
 
-        # 4. Compila il progetto
-        - name: Compila il progetto
+        steps:
+
+        - name: Checkout repo
+          uses: actions/checkout@v5
+
+        # The runners have no GPU and no CUDA Toolkit: CPU-only build, the
+        # CUDA functions are replaced by stubs.
+        - name: Configure CMake
+          run: cmake -B build -DCMAKE_BUILD_TYPE=Release -DNN_USE_CUDA=OFF
+
+        - name: Build
           run: cmake --build build --config Release
 
+        # CudaTest skips every test without a GPU; --allow-running-no-tests
+        # keeps Catch2 from reporting a run where every test was skipped as a failure.
         - name: Test Ubuntu
           if: runner.os != 'Windows'
           run: |
@@ -36,6 +39,7 @@ jobs:
             ./build/LossTest
             ./build/OptimizerTest
             ./build/ModuleTest
+            ./build/CudaTest --allow-running-no-tests
 
 
         - name: Test Windows
@@ -46,4 +50,5 @@ jobs:
             ./build/Release/LossTest.exe
             ./build/Release/OptimizerTest.exe
             ./build/Release/ModuleTest.exe
+            ./build/Release/CudaTest.exe --allow-running-no-tests
 

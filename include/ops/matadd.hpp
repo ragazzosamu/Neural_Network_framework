@@ -52,20 +52,16 @@ class MatAddOp : public Operation {
 
   private:
     /**
-     * @brief Given a flat output index, decomposes it into per-dimension
-     *        coordinates and uses them, together with each tensor's
-     *        broadcast-adjusted strides, to compute the corresponding memory
-     *        offset in A and B.
-     *
-     * @param i        Flat output index, expected in [0, output.size()).
-     * @param outShape Shape of the (broadcast) output tensor.
-     * @param stridesA Broadcast-adjusted strides of A (see broadcast_strides()).
-     * @param stridesB Broadcast-adjusted strides of B.
-     * @param[out] offsetA Memory offset of element i within A.
-     * @param[out] offsetB Memory offset of element i within B.
+     * @brief True for the Linear bias layout: A = [R, N] (the values),
+     *        B = [1, N] (the bias). The bias row is added to every row of A.
      */
-    static void broadcast_offsets(size_t i, const std::vector<size_t> &outShape, const std::vector<size_t> &stridesA,
-                                  const std::vector<size_t> &stridesB, size_t &offsetA, size_t &offsetB);
+    static bool is_row_bias(const std::vector<size_t> &shapeA, const std::vector<size_t> &shapeB);
+
+    /**
+     * @brief True for the Conv2D bias layout: A = [batch, C, P] (the values),
+     *        B = [C, 1] (the bias). bias[c] is added to every element of row (batch, c).
+     */
+    static bool is_channel_bias(const std::vector<size_t> &shapeA, const std::vector<size_t> &shapeB);
 
     /**
      * @brief Pads `strides` on the left with 0s up to `maxRank`, then zeroes

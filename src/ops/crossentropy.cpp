@@ -1,13 +1,7 @@
 #include "ops/crossentropy.hpp"
-#include <cmath>
+#include "cpu/crossentropy.hpp"
+#include "cuda/crossentropy.hpp"
 #include <stdexcept>
-
-namespace {
-// Added to the predicted probability before taking its log (forward) or
-// dividing by it (backward), to avoid log(0) / division by zero when a
-// predicted probability underflows to exactly 0.
-constexpr float kEpsilon = 1e-7f;
-} // namespace
 
 // Computes, for each row, the cross-entropy loss = -sum_j(target_j * log(p_j))
 // between the predicted distribution (o_inputs[0], typically a softmax
@@ -28,6 +22,10 @@ std::shared_ptr<Tensor> CrossEntropyOp::forward() {
         throw std::invalid_argument("Predicted and target tensors must have the same shape");
     }
 
+    if (model_output->device() != target->device()) {
+        throw std::invalid_argument("Predicted and target tensors are on different devices");
+    }
+
     vector<size_t> shape = model_output->shape();
 
     // shape.back() below requires at least one dimension.
@@ -42,31 +40,22 @@ std::shared_ptr<Tensor> CrossEntropyOp::forward() {
         throw std::invalid_argument("The last dimension must be non-zero");
     }
 
-    auto model_output_data = model_output->data();
-    auto target_data = target->data();
-
     // One loss value per row: same shape as the inputs, but with the last
     // dimension collapsed to 1.
     vector<size_t> loss_shape = shape;
     loss_shape.back() = 1;
-    Tensor loss(loss_shape);
+    Tensor loss(loss_shape, true, model_output->device());
 
     size_t operation_number = model_output->size() / column_number;
 
-    for (size_t i = 0; i < operation_number; ++i) {
-        size_t offset = i * column_number;
-        float sum = 0.0f;
-
-        // sum_j(target_j * log(p_j)) for this row. Adding kEpsilon guards
-        // against log(0): when target_j is 0 (as it is for every non-target
-        // class in a one-hot target), that term should contribute 0 to the
-        // sum regardless of p_j, but 0 * log(0) would otherwise evaluate to
-        // NaN (0 * -inf) in floating point.
-        for (size_t j = 0; j < column_number; ++j) {
-            sum += target_data[offset + j] * std::log(model_output_data[offset + j] + kEpsilon);
+    if (model_output->device() == Device::CUDA) {
+        // The kernels walk the rows with flat indices: only valid for contiguous inputs.
+        if (!model_output->is_contiguous() || !target->is_contiguous()) {
+            throw std::runtime_error("CrossEntropyOp: non-contiguous inputs are not supported on CUDA yet");
         }
-
-        loss.set_data(i, -sum);
+        cuda_crossentropy(model_output->data(), target->data(), loss.data(), operation_number, column_number);
+    } else {
+        cpu_crossentropy(model_output->data(), target->data(), loss.data(), operation_number, column_number);
     }
 
     if (model_output->requires_grad() || target->requires_grad()) {
@@ -116,24 +105,22 @@ void CrossEntropyOp::backward(std::shared_ptr<Tensor> grad) const {
     }
 
     if (model_output->get_grad() == nullptr) {
-        model_output->set_grad(std::make_shared<Tensor>(shape));
+        model_output->set_grad(std::make_shared<Tensor>(shape, true, model_output->device()));
     }
 
-    auto model_output_data = model_output->data();
-    auto target_data = target->data();
-    auto grad_data = grad->data();
-    auto grad_output = model_output->get_grad();
+    size_t operation_number = model_output->size() / column_number;
 
-    size_t size = model_output->size();
-
-    for (size_t i = 0; i < size; ++i) {
-        size_t batch_idx = i / column_number;
-
-        // grad_data holds one value per row (loss has shape (...,1)), so
-        // every element within a row shares the same incoming gradient.
-        float local_grad = target_data[i] / (model_output_data[i] + kEpsilon);
-        float total_grad = grad_data[batch_idx] * local_grad;
-
-        grad_output->add_to_data(i, -total_grad);
+    if (model_output->device() == Device::CUDA) {
+        if (grad->device() != Device::CUDA || target->device() != Device::CUDA) {
+            throw std::invalid_argument("Gradient, predicted and target tensors are on different devices");
+        }
+        if (!grad->is_contiguous() || !model_output->get_grad()->is_contiguous()) {
+            throw std::runtime_error("CrossEntropyOp: non-contiguous gradients are not supported on CUDA yet");
+        }
+        cuda_crossentropy_backward(model_output->data(), target->data(), grad->data(), model_output->get_grad()->data(), operation_number,
+                                   column_number);
+    } else {
+        cpu_crossentropy_backward(model_output->data(), target->data(), grad->data(), model_output->get_grad()->data(), operation_number,
+                                  column_number);
     }
 }

@@ -1,4 +1,6 @@
 #include "ops/mse.hpp"
+#include "cpu/mse.hpp"
+#include "cuda/mse.hpp"
 #include <stdexcept>
 
 std::shared_ptr<Tensor> MseOp::forward() {
@@ -29,25 +31,23 @@ std::shared_ptr<Tensor> MseOp::forward() {
         throw std::invalid_argument("The last dimension must be non-zero");
     }
 
-    auto predicted_data = predicted->data();
-    auto target_data = target->data();
-
     vector<size_t> loss_shape = shape;
     loss_shape.back() = 1;
-    Tensor loss(loss_shape);
+    if (predicted->device() != target->device()) {
+        throw std::invalid_argument("Predicted and target tensors are on different devices");
+    }
+    Tensor loss(loss_shape, true, predicted->device());
 
     size_t operation_number = predicted->size() / column_number;
 
-    for (size_t i = 0; i < operation_number; ++i) {
-        size_t offset = i * column_number;
-        float sum = 0.0f;
-
-        for (size_t j = 0; j < column_number; ++j) {
-            float diff = predicted_data[offset + j] - target_data[offset + j];
-            sum += diff * diff;
+    if (predicted->device() == Device::CUDA) {
+        // The kernels walk the rows with flat indices: only valid for contiguous inputs.
+        if (!predicted->is_contiguous() || !target->is_contiguous()) {
+            throw std::runtime_error("MseOp: non-contiguous inputs are not supported on CUDA yet");
         }
-
-        loss.set_data(i, sum / static_cast<float>(column_number));
+        cuda_mse(predicted->data(), target->data(), loss.data(), operation_number, column_number);
+    } else {
+        cpu_mse(predicted->data(), target->data(), loss.data(), operation_number, column_number);
     }
 
     auto output = std::make_shared<Tensor>(loss);
@@ -92,23 +92,20 @@ void MseOp::backward(std::shared_ptr<Tensor> grad) const {
     }
 
     if (predicted->get_grad() == nullptr) {
-        predicted->set_grad(std::make_shared<Tensor>(shape));
+        predicted->set_grad(std::make_shared<Tensor>(shape, true, predicted->device()));
     }
-
-    auto predicted_data = predicted->data();
-    auto target_data = target->data();
-    auto grad_data = grad->data();
-    auto predicted_grad = predicted->get_grad();
 
     size_t operation_number = predicted->size() / column_number;
 
-    for (size_t i = 0; i < operation_number; ++i) {
-        size_t offset = i * column_number;
-        float grad_row = grad_data[i] / static_cast<float>(column_number);
-
-        for (size_t j = 0; j < column_number; ++j) {
-            float final_grad = grad_row * 2.0f * (predicted_data[offset + j] - target_data[offset + j]);
-            predicted_grad->add_to_data(offset + j, final_grad);
+    if (predicted->device() == Device::CUDA) {
+        if (grad->device() != Device::CUDA || target->device() != Device::CUDA) {
+            throw std::invalid_argument("Gradient, predicted and target tensors are on different devices");
         }
+        if (!grad->is_contiguous() || !predicted->get_grad()->is_contiguous()) {
+            throw std::runtime_error("MseOp: non-contiguous gradients are not supported on CUDA yet");
+        }
+        cuda_mse_backward(predicted->data(), target->data(), grad->data(), predicted->get_grad()->data(), operation_number, column_number);
+    } else {
+        cpu_mse_backward(predicted->data(), target->data(), grad->data(), predicted->get_grad()->data(), operation_number, column_number);
     }
 }

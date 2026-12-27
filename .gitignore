@@ -54,6 +54,12 @@ lib/
 *.pch
 
 # ========================
+# Log e output di profiling
+# ========================
+*.log
+callgrind-results*/
+
+# ========================
 # Editor e IDE (VS Code, CLion, VS, Vim, Mac)
 # ========================
 .vscode/
@@ -67,3 +73,9 @@ lib/
 
 gradients/
 weights/
+examples/data/mnist/*.bin
+examples/data/mnist/*.idx
+examples/data/mnist/*.gz
+examples/data/mnist/*.dat
+examples/data/mnist/*.raw
+!examples/data/.gitkeep

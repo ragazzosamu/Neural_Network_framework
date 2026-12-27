@@ -59,24 +59,6 @@ class MatMulOp : public Operation {
 
   private:
     /**
-     * @brief Decomposes a flat batch index into per-dimension coordinates and,
-     *        together with each tensor's broadcast-adjusted strides, computes
-     *        the memory offset of that batch's matrix in A, B and the output.
-     *
-     * @param i             Flat batch index, expected in [0, number_of_batches).
-     * @param outShape      Shape of the (broadcast) output tensor.
-     * @param stridesA      Broadcast-adjusted strides of A (see broadcast_strides()).
-     * @param stridesB      Broadcast-adjusted strides of B.
-     * @param stridesOutput Broadcast-adjusted strides of the output.
-     * @param[out] offsetA      Memory offset of batch i within A.
-     * @param[out] offsetB      Memory offset of batch i within B.
-     * @param[out] offsetOutput Memory offset of batch i within the output.
-     */
-    static void broadcast_offsets(size_t i, const std::vector<size_t> &outShape, const std::vector<size_t> &stridesA,
-                                  const std::vector<size_t> &stridesB, const std::vector<size_t> &stridesOutput, size_t &offsetA, size_t &offsetB,
-                                  size_t &offsetOutput);
-
-    /**
      * @brief Pads `strides` on the left with 0s up to `maxRank`, then zeroes the
      *        stride of every axis where `shape` is 1 (a broadcast axis), so that
      *        iterating along a broadcast axis always re-reads the same element.

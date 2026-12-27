@@ -58,7 +58,9 @@ std::shared_ptr<Tensor> Loss::cross_entropy(std::shared_ptr<Tensor> &model_outpu
         };
     }();
 
-    mean_loss->set_grad(std::make_shared<Tensor>(std::vector<size_t>{1}, std::shared_ptr<float[]>(new float[1]{1.0f}), false));
+    // The seed gradient d(loss)/d(loss) = 1 lives on the loss device (on CUDA
+    // the constructor copies the CPU value to the GPU).
+    mean_loss->set_grad(std::make_shared<Tensor>(std::vector<size_t>{1}, std::shared_ptr<float[]>(new float[1]{1.0f}), false, mean_loss->device()));
     return mean_loss;
 }
 
@@ -94,6 +96,8 @@ std::shared_ptr<Tensor> Loss::mse(std::shared_ptr<Tensor> &model_output, std::sh
         };
     }();
 
-    mean_loss->set_grad(std::make_shared<Tensor>(std::vector<size_t>{1}, std::shared_ptr<float[]>(new float[1]{1.0f}), false));
+    // The seed gradient d(loss)/d(loss) = 1 lives on the loss device (on CUDA
+    // the constructor copies the CPU value to the GPU).
+    mean_loss->set_grad(std::make_shared<Tensor>(std::vector<size_t>{1}, std::shared_ptr<float[]>(new float[1]{1.0f}), false, mean_loss->device()));
     return mean_loss;
 }

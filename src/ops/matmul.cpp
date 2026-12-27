@@ -1,4 +1,6 @@
 #include "ops/matmul.hpp"
+#include "cpu/matmul.hpp"
+#include "cuda/matmul.hpp"
 #include <algorithm>
 #include <stdexcept>
 #include <vector>
@@ -17,8 +19,86 @@ std::shared_ptr<Tensor> MatMulOp::forward() {
         throw std::invalid_argument("Input tensors must not be null");
     }
 
+    if (tensorA->device() != tensorB->device()) {
+        throw std::invalid_argument("Input tensors are on different devices");
+    }
+
     std::vector<size_t> shapeA = tensorA->shape();
     std::vector<size_t> shapeB = tensorB->shape();
+
+    // Fast paths for contiguous matrices (OpenBLAS when available, see
+    // cpu/matmul.hpp). Zero-sized matrices are left to the generic path below,
+    // which rejects them with std::invalid_argument (cblas_sgemm would
+    // silently accept them).
+    const bool contiguous = tensorA->is_contiguous() && tensorB->is_contiguous();
+    const bool contiguous_2d = contiguous && shapeA.size() == 2 && shapeB.size() == 2 && shapeA[1] == shapeB[0] && shapeA[0] != 0 && shapeB[1] != 0;
+    const bool contiguous_batched =
+        contiguous && shapeA.size() == 2 && shapeB.size() == 3 && shapeA[1] == shapeB[1] && shapeA[0] != 0 && shapeB[2] != 0;
+
+    if (tensorA->device() == Device::CUDA) {
+        // On the GPU only the two contiguous cases used by Linear and Conv2D
+        // are implemented; the general broadcast path is CPU only for now.
+        if (contiguous_2d) {
+            // [M, K] @ [K, N]: a batch of one, so the batch strides are not used.
+            Tensor output(std::vector<size_t>{shapeA[0], shapeB[1]}, true, Device::CUDA);
+            cuda_matmul(tensorA->data(), tensorB->data(), output.data(), 0, 0, shapeA[1], shapeB[1], shapeA[0], 1);
+
+            if (tensorA->requires_grad() || tensorB->requires_grad()) {
+                output.set_requires_grad(true);
+                output.set_operation(shared_from_this());
+            }
+            return std::make_shared<Tensor>(std::move(output));
+        }
+
+        if (contiguous_batched) {
+            // Conv2D: [M, K] @ [batch, K, N]. A is shared by the whole batch
+            // (batch stride 0), every matrix of B has K * N floats.
+            const size_t batch_size = shapeB[0];
+            const size_t rows = shapeA[0];
+            const size_t inner = shapeA[1];
+            const size_t columns = shapeB[2];
+            Tensor output(std::vector<size_t>{batch_size, rows, columns}, true, Device::CUDA);
+            cuda_matmul(tensorA->data(), tensorB->data(), output.data(), 0, inner * columns, inner, columns, rows, batch_size);
+
+            if (tensorA->requires_grad() || tensorB->requires_grad()) {
+                output.set_requires_grad(true);
+                output.set_operation(shared_from_this());
+            }
+            return std::make_shared<Tensor>(std::move(output));
+        }
+
+        throw std::runtime_error("MatMulOp: only contiguous [M, K] @ [K, N] and [M, K] @ [batch, K, N] are supported on CUDA yet");
+    }
+
+    if (contiguous_batched) {
+        const size_t batch_size = shapeB[0];
+        const size_t rows = shapeA[0];
+        const size_t inner = shapeA[1];
+        const size_t columns = shapeB[2];
+        Tensor output(std::vector<size_t>{batch_size, rows, columns});
+
+        cpu_matmul_batched(tensorA->data(), tensorB->data(), output.data(), batch_size, rows, columns, inner);
+
+        if (tensorA->requires_grad() || tensorB->requires_grad()) {
+            output.set_requires_grad(true);
+            output.set_operation(shared_from_this());
+        }
+
+        return std::make_shared<Tensor>(std::move(output));
+    }
+
+    if (contiguous_2d) {
+        Tensor output(std::vector<size_t>{shapeA[0], shapeB[1]});
+
+        cpu_matmul(tensorA->data(), tensorB->data(), output.data(), shapeA[0], shapeB[1], shapeA[1]);
+
+        if (tensorA->requires_grad() || tensorB->requires_grad()) {
+            output.set_requires_grad(true);
+            output.set_operation(shared_from_this());
+        }
+
+        return std::make_shared<Tensor>(std::move(output));
+    }
 
     size_t maxRank = std::max(shapeA.size(), shapeB.size());
 
@@ -50,12 +130,14 @@ std::shared_ptr<Tensor> MatMulOp::forward() {
         shapeOutput[i] = std::max(shapeA[i], shapeB[i]);
     }
 
-    Tensor output(shapeOutput);
-    size_t output_size = output.size();
+    // A zero-sized row/column dimension would make the number of batches
+    // (computed by dividing by rows * columns) undefined behaviour instead of
+    // just an empty result.
+    if (shapeOutput[maxRank - 2] == 0 || shapeOutput[maxRank - 1] == 0) {
+        throw std::invalid_argument("Matrix dimensions must be non-zero");
+    }
 
-    // Note: forcing a stride to 0 makes every index along that axis map back to the same
-    // (first) element in memory. That trick was used by the original ("sol1") approach
-    // below to compute the dot product; it is not needed by the current implementation.
+    Tensor output(shapeOutput);
 
     // Broadcast-adjusted strides (batch dimensions with size 1 get stride 0, so that
     // iterating over them always points back to the same, single, slice of the tensor).
@@ -63,67 +145,7 @@ std::shared_ptr<Tensor> MatMulOp::forward() {
     std::vector<size_t> stridesB = broadcast_strides(tensorB->strides(), shapeB, maxRank);
     std::vector<size_t> stridesOutput = broadcast_strides(output.strides(), shapeOutput, maxRank);
 
-    // Approach 2 ("sol2")
-
-    // Original (non-broadcast) strides: needed to know the real step size in memory
-    // when moving along the row/column of the actual matrices (not the broadcast view).
-    size_t A_column_number = shapeA[maxRank - 1];
-    size_t A_row_number = shapeA[maxRank - 2];
-    size_t B_column_number = shapeB[maxRank - 1];
-
-    size_t stride_column_A = stridesA[maxRank - 1];
-    size_t stride_row_A = stridesA[maxRank - 2];
-
-    size_t stride_column_B = stridesB[maxRank - 1];
-    size_t stride_row_B = stridesB[maxRank - 2];
-
-    size_t stride_column_output = stridesOutput[maxRank - 1];
-    size_t stride_row_output = stridesOutput[maxRank - 2];
-
-    // A zero-sized row/column dimension would make the division below
-    // (0 / 0, or output_size / 0) undefined behaviour instead of just an empty result.
-    if (A_row_number == 0 || B_column_number == 0) {
-        throw std::invalid_argument("Matrix dimensions must be non-zero");
-    }
-
-    // Total number of matrices (batches) to multiply.
-    size_t iteration_number = output_size / (A_row_number * B_column_number);
-
-    // Cache the underlying buffers/shape once, instead of re-invoking these accessors
-    // on every single access inside the loops below.
-    const auto &dataA = tensorA->data();
-    const auto &dataB = tensorB->data();
-    const auto &outShape = output.shape();
-
-    for (size_t b = 0; b < iteration_number; ++b) {
-
-        size_t offsetA, offsetB, offsetOutput;
-        broadcast_offsets(b, outShape, stridesA, stridesB, stridesOutput, offsetA, offsetB, offsetOutput);
-        // offsetA/offsetB/offsetOutput now point to the first element of the
-        // current batch's matrices.
-
-        for (size_t i = 0; i < A_row_number; ++i) {
-            // Row-only parts of the offsets, hoisted out of the k loop since they
-            // don't depend on k.
-            size_t row_offset_A = offsetA + i * stride_row_A;
-            size_t row_offset_output = offsetOutput + i * stride_row_output;
-
-            for (size_t k = 0; k < A_column_number; ++k) {
-                float valA = dataA[row_offset_A + k * stride_column_A];
-                // valA is loaded once and reused for every j below, since this single
-                // A element contributes to every element of output row i for this k.
-
-                // Column-only part of B's offset (w.r.t. k), hoisted out of the j loop.
-                size_t col_offset_B = offsetB + k * stride_row_B;
-
-                for (size_t j = 0; j < B_column_number; ++j) {
-                    float value = valA * dataB[col_offset_B + j * stride_column_B];
-                    size_t output_index = row_offset_output + j * stride_column_output;
-                    output.add_to_data(output_index, value);
-                }
-            }
-        }
-    }
+    cpu_matmul_broadcast(tensorA->data(), tensorB->data(), output.data(), shapeOutput, shapeA[maxRank - 1], stridesA, stridesB, stridesOutput);
 
     if (tensorA->requires_grad() || tensorB->requires_grad()) {
         output.set_requires_grad(true);
@@ -132,30 +154,6 @@ std::shared_ptr<Tensor> MatMulOp::forward() {
 
     return std::make_shared<Tensor>(std::move(output));
 }
-
-// Approach 1 ("sol1"), deprecated: functionally correct, but too slow.
-/*
-stridesA[maxRank - 1] = 0;
-stridesB[maxRank - 2] = 0;
-
-for (size_t i = 0; i < output_size; ++i) {
-    size_t offsetA, offsetB;
-    broadcast_offsets(i, shapeOutput, stridesA, stridesB, offsetA, offsetB);
-
-    size_t operation_numbers = shapeA[maxRank - 1];
-    float value = 0;
-
-    // Deprecated: fewer nested loops, but memory accesses jump around non-contiguously,
-    // which hurts cache locality.
-    for (size_t j = 0; j < operation_numbers; ++j) {
-        // Use the original column stride of A and row stride of B to compute the dot product.
-        value += (offsetA + j * tensorA->strides()[maxRank - 1]) *
-                 (offsetB + j * tensorB->strides()[maxRank - 2]);
-    }
-
-    output.set_data(i, value);
-}
-*/
 
 // Backward pass for C = A @ B: given dC (grad), accumulates dA and dB into
 // A's and B's gradient tensors.
@@ -176,13 +174,62 @@ void MatMulOp::backward(std::shared_ptr<Tensor> grad) const {
         throw std::invalid_argument("Input tensors must not be null");
     }
 
+    if (grad->device() != tensorA->device() || tensorA->device() != tensorB->device()) {
+        throw std::invalid_argument("Gradient and input tensors are on different devices");
+    }
+
+    // The gradients are created on the device of their tensor, so that on
+    // CUDA the kernels accumulate into GPU buffers.
     std::vector<size_t> shapeA = tensorA->shape();
     if (tensorA->get_grad() == nullptr) {
-        tensorA->set_grad(std::make_shared<Tensor>(shapeA));
+        tensorA->set_grad(std::make_shared<Tensor>(shapeA, true, tensorA->device()));
     }
     std::vector<size_t> shapeB = tensorB->shape();
     if (tensorB->get_grad() == nullptr) {
-        tensorB->set_grad(std::make_shared<Tensor>(shapeB));
+        tensorB->set_grad(std::make_shared<Tensor>(shapeB, true, tensorB->device()));
+    }
+
+    const auto &shapeGrad = grad->shape();
+    // As in forward(), zero-sized matrices fall through to the generic path,
+    // which rejects them.
+    const bool contiguous = tensorA->is_contiguous() && tensorB->is_contiguous() && grad->is_contiguous();
+    const bool contiguous_batched = contiguous && shapeA.size() == 2 && shapeB.size() == 3 && shapeGrad.size() == 3 && shapeA[1] == shapeB[1] &&
+                                    shapeGrad[1] != 0 && shapeGrad[2] != 0 && shapeGrad[0] == shapeB[0] && shapeGrad[1] == shapeA[0] &&
+                                    shapeGrad[2] == shapeB[2];
+    const bool contiguous_2d = contiguous && shapeA.size() == 2 && shapeB.size() == 2 && shapeGrad.size() == 2 && shapeA[1] == shapeB[0] &&
+                               shapeGrad[0] == shapeA[0] && shapeGrad[1] == shapeB[1] && shapeGrad[0] != 0 && shapeGrad[1] != 0;
+
+    if (tensorA->device() == Device::CUDA) {
+        // Same two cases as the CUDA branch of forward(). cuda_matmul_backward
+        // launches the kernel twice (grad_A, then grad_B); for Conv2D the
+        // shared A gets the sum of the gradients of the whole batch.
+        if (contiguous_2d) {
+            cuda_matmul_backward(tensorA->data(), tensorB->data(), tensorA->get_grad()->data(), tensorB->get_grad()->data(), grad->data(), 0, 0,
+                                 shapeA[1], shapeB[1], shapeA[0], 1);
+            return;
+        }
+
+        if (contiguous_batched) {
+            const size_t inner = shapeA[1];
+            const size_t columns = shapeB[2];
+            cuda_matmul_backward(tensorA->data(), tensorB->data(), tensorA->get_grad()->data(), tensorB->get_grad()->data(), grad->data(), 0,
+                                 inner * columns, inner, columns, shapeA[0], shapeB[0]);
+            return;
+        }
+
+        throw std::runtime_error("MatMulOp: only contiguous [M, K] @ [K, N] and [M, K] @ [batch, K, N] are supported on CUDA yet");
+    }
+
+    if (contiguous_batched) {
+        cpu_matmul_batched_backward(tensorA->data(), tensorB->data(), grad->data(), tensorA->get_grad()->data(), tensorB->get_grad()->data(),
+                                    shapeB[0], shapeA[0], shapeB[2], shapeA[1]);
+        return;
+    }
+
+    if (contiguous_2d) {
+        cpu_matmul_backward(tensorA->data(), tensorB->data(), grad->data(), tensorA->get_grad()->data(), tensorB->get_grad()->data(), shapeA[0],
+                            shapeB[1], shapeA[1]);
+        return;
     }
 
     size_t maxRank = std::max(shapeA.size(), shapeB.size());
@@ -196,104 +243,28 @@ void MatMulOp::backward(std::shared_ptr<Tensor> grad) const {
     shapeA.insert(shapeA.begin(), maxRank - shapeA.size(), 1);
     shapeB.insert(shapeB.begin(), maxRank - shapeB.size(), 1);
 
-    // Broadcast-adjusted strides, used to find each batch's offset.
-    std::vector<size_t> stridesA = broadcast_strides(tensorA->strides(), shapeA, maxRank);
-    std::vector<size_t> stridesB = broadcast_strides(tensorB->strides(), shapeB, maxRank);
-    std::vector<size_t> stridesgrad = broadcast_strides(grad->strides(), grad->shape(), maxRank);
-
-    // Original (non-broadcast) strides: the real step size in memory for each matrix.
-    size_t A_column_number = shapeA[maxRank - 1];
-    size_t B_row_number = shapeB[maxRank - 2];
-    size_t grad_column_number = grad->shape()[maxRank - 1];
-    size_t grad_row_number = grad->shape()[maxRank - 2];
-
-    size_t stride_column_A = tensorA->strides()[maxRank - 1];
-    size_t stride_row_A = tensorA->strides()[maxRank - 2];
-
-    size_t stride_column_B = tensorB->strides()[maxRank - 1];
-    size_t stride_row_B = tensorB->strides()[maxRank - 2];
-
-    size_t stride_column_grad = grad->strides()[maxRank - 1];
-    size_t stride_row_grad = grad->strides()[maxRank - 2];
-
-    // A zero-sized row/column dimension would make the division below
+    // A zero-sized row/column dimension would make the number of batches
     // undefined behaviour instead of just an empty result.
-    if (grad_row_number == 0 || grad_column_number == 0) {
+    if (shapeGrad[maxRank - 2] == 0 || shapeGrad[maxRank - 1] == 0) {
         throw std::invalid_argument("Gradient matrix dimensions must be non-zero");
     }
 
-    // Total number of matrices (batches).
-    size_t iteration_number = grad->size() / (grad_row_number * grad_column_number);
+    // Broadcast-adjusted strides, used to find each batch's offset.
+    std::vector<size_t> stridesA = broadcast_strides(tensorA->strides(), shapeA, maxRank);
+    std::vector<size_t> stridesB = broadcast_strides(tensorB->strides(), shapeB, maxRank);
+    std::vector<size_t> stridesgrad = broadcast_strides(grad->strides(), shapeGrad, maxRank);
 
-    // Cache the underlying buffers/shape/gradient-tensors once, instead of
-    // re-invoking these accessors on every single access inside the loops below.
-    const auto &dataA = tensorA->data();
-    const auto &dataB = tensorB->data();
-    const auto &dataGrad = grad->data();
-    const auto &gradShape = grad->shape();
-    const auto &gradA = tensorA->get_grad();
-    const auto &gradB = tensorB->get_grad();
+    // A and B are read through their own strides (they may be non-contiguous
+    // views), but dA and dB are separate tensors with their own (normally
+    // contiguous) layout, so they must be written through *their* strides.
+    std::vector<size_t> stridesGradA = broadcast_strides(tensorA->get_grad()->strides(), shapeA, maxRank);
+    std::vector<size_t> stridesGradB = broadcast_strides(tensorB->get_grad()->strides(), shapeB, maxRank);
 
-    for (size_t b = 0; b < iteration_number; ++b) {
-        size_t offsetA, offsetB, offsetgrad;
-        broadcast_offsets(b, gradShape, stridesA, stridesB, stridesgrad, offsetA, offsetB, offsetgrad);
-
-        for (size_t i = 0; i < grad_row_number; ++i) {
-            // Row-only parts of the offsets, hoisted out of the k loop since they
-            // don't depend on k.
-            size_t row_offset_A = offsetA + i * stride_row_A;
-            size_t row_offset_grad = offsetgrad + i * stride_row_grad;
-
-            for (size_t j = 0; j < B_row_number; ++j) {
-                size_t A_idx = row_offset_A + j * stride_column_A;
-                float valA = dataA[A_idx];
-                size_t row_offset_B = offsetB + j * stride_row_B;
-
-                float acc = 0.0f;
-                // For this row i of the gradient, loop over each row j of B (equivalently, each
-                // column of B^T). For every j, scanning along k both scatters the corresponding
-                // contribution into dB, one element at a time, and simultaneously accumulates
-                // the running dot-product sum that becomes dA[i,j].
-                for (size_t k = 0; k < grad_column_number; ++k) {
-                    float valgrad = dataGrad[row_offset_grad + k * stride_column_grad];
-                    size_t B_idx = row_offset_B + k * stride_column_B;
-
-                    gradB->add_to_data(B_idx, valA * valgrad);
-                    acc += valgrad * dataB[B_idx];
-                }
-
-                gradA->add_to_data(A_idx, acc);
-            }
-        }
-    }
+    cpu_matmul_broadcast_backward(tensorA->data(), tensorB->data(), grad->data(), tensorA->get_grad()->data(), tensorB->get_grad()->data(), shapeGrad,
+                                  shapeB[maxRank - 2], stridesA, stridesB, stridesgrad, stridesGradA, stridesGradB);
 }
 
 // ---------- Private Helper ----------
-
-// Given a flat batch index `i` (0..number_of_batches-1) and the output's batch shape,
-// decomposes `i` back into per-dimension coordinates (row-major, starting from the
-// last batch dimension) and uses them, together with each tensor's broadcast strides,
-// to compute the memory offset of that batch's matrix in A, B and the output.
-void MatMulOp::broadcast_offsets(size_t i, const std::vector<size_t> &outShape, const std::vector<size_t> &stridesA,
-                                 const std::vector<size_t> &stridesB, const std::vector<size_t> &stridesOutput, size_t &offsetA, size_t &offsetB,
-                                 size_t &offsetOutput) {
-    size_t maxRank = outShape.size();
-    size_t temp = i;
-    offsetA = 0;
-    offsetB = 0;
-    offsetOutput = 0;
-
-    // Only the batch dimensions (everything except the last two, which are the
-    // actual matrix rows/columns) are decomposed here.
-    for (size_t d = 0; d < maxRank - 2; ++d) {
-        size_t coord = temp % outShape[maxRank - d - 3];
-        temp = temp / outShape[maxRank - d - 3];
-
-        offsetA += coord * stridesA[maxRank - d - 3];
-        offsetB += coord * stridesB[maxRank - d - 3];
-        offsetOutput += coord * stridesOutput[maxRank - d - 3];
-    }
-}
 
 // Pads `strides` on the left with 0s up to `maxRank`, then zeroes out the stride of
 // every axis where `shape` is 1 (broadcast axis), so that iterating along a broadcast
